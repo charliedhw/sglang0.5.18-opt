@@ -1,0 +1,27 @@
+--- a/sglang/srt/layers/moe/ep_moe/layer.py
++++ b/sglang/srt/layers/moe/ep_moe/layer.py
+@@ -2019,9 +2019,21 @@
+ 
+         # ---- second GEMM ----
+         n2 = w2_scales.size(1)
+-        down_output = torch.empty(
+-            (num_groups, m, n2), device=q_a2_all.device, dtype=torch.bfloat16
+-        )
++        down_output = None
++        if os.environ.get("SGLANG_DEEPEP_ZERO_COPY_COMBINE", "0") == "1":
++            _ll = getattr(self.dispatcher, "_low_latency_dispatcher", None)
++            if _ll is not None and getattr(_ll, "handle", None) is not None:
++                _cand = _ll._get_buffer().get_next_low_latency_combine_buffer(_ll.handle)
++                if (
++                    _cand.shape == (num_groups, m, n2)
++                    and _cand.dtype == torch.bfloat16
++                    and _cand.is_contiguous()
++                ):
++                    down_output = _cand
++        if down_output is None:
++            down_output = torch.empty(
++                (num_groups, m, n2), device=q_a2_all.device, dtype=torch.bfloat16
++            )
+ 
+         grouped_w4a8_op(
+             q_a2_all,

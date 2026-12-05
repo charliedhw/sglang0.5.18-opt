@@ -1,0 +1,102 @@
+--- a/sglang/srt/speculative/draft_lm_head_vp.py
++++ b/sglang/srt/speculative/draft_lm_head_vp.py
+@@ -19,7 +19,7 @@
+ 
+ _SKINNY_TUNE = {
+     (38720, 6144): (2, 2, 1),
+-    (19360, 6144): (1, 1, 1),
++    (19360, 6144): (2, 2, 1),
+ }
+ 
+ 
+@@ -313,52 +313,62 @@
+                 f"{(self.vocab_size, self.hidden_size)}."
+             )
+ 
++        slice_graph_rows = (
++            os.environ.get("SGLANG_HCU_DRAFT_VP_SLICE_ROWS", "0") == "1"
++            and torch.cuda.is_current_stream_capturing()
++            and local_rows > 0
++        )
++        active_per_rank = (
++            min(self.max_rows_per_rank, ((local_rows + 7) // 8) * 8)
++            if slice_graph_rows
++            else self.max_rows_per_rank
++        )
++        active_total = self.vp_size * active_per_rank
++        lh = self.local_hidden[:active_per_rank]
++        gh = self.gathered_hidden[:active_total]
++        ll = self.local_logits[:active_total]
++        lc = self.local_candidates[:active_total]
++        gc = self.gathered_candidates[: self.vp_size * active_total]
++
+         if local_rows:
+-            self.local_hidden[:local_rows].copy_(hidden_states)
+-        if local_rows < self.max_rows_per_rank:
+-            self.local_hidden[local_rows:].zero_()
++            lh[:local_rows].copy_(hidden_states)
++        if local_rows < active_per_rank:
++            lh[local_rows:].zero_()
+         if self.hidden_gather is None:
+             torch.distributed.all_gather_into_tensor(
+-                self.gathered_hidden, self.local_hidden, group=self.process_group
++                gh, lh, group=self.process_group
+             )
+         else:
+-            self.hidden_gather.all_gather_unreg(
+-                self.local_hidden, out=self.gathered_hidden
+-            )
+-
+-        if _try_skinny_mm_(self.gathered_hidden, self.weight_shard_t, self.local_logits) is None:
+-            torch.mm(
+-                self.gathered_hidden,
+-                self.weight_shard_t,
+-                out=self.local_logits,
+-            )
++            self.hidden_gather.all_gather_unreg(lh, out=gh)
++
++        if _try_skinny_mm_(gh, self.weight_shard_t, ll) is None:
++            torch.mm(gh, self.weight_shard_t, out=ll)
+         if logit_scale is not None:
+-            self.local_logits.mul_(logit_scale)
++            ll.mul_(logit_scale)
+         if final_logit_softcapping:
+-            self.local_logits.div_(final_logit_softcapping)
+-            self.local_logits.tanh_()
+-            self.local_logits.mul_(final_logit_softcapping)
+-
+-        local_scores, local_token_ids = torch.max(self.local_logits, dim=-1)
+-        self.local_candidates[:, 0].copy_(local_scores)
+-        # Vocabulary shards are much smaller than FP32's exact integer range.
+-        self.local_candidates[:, 1].copy_(local_token_ids)
++            ll.div_(final_logit_softcapping)
++            ll.tanh_()
++            ll.mul_(final_logit_softcapping)
++
++        local_scores, local_token_ids = torch.max(ll, dim=-1)
++        lc[:, 0].copy_(local_scores)
++        lc[:, 1].copy_(local_token_ids)
+         torch.distributed.all_gather_into_tensor(
+-            self.gathered_candidates,
+-            self.local_candidates,
++            gc,
++            lc,
+             group=self.process_group,
+         )
+ 
+-        gathered_candidates = self.gathered_candidates.view(
++        gathered_candidates = gc.view(
+             self.vp_size,
+-            self.total_rows,
++            active_total,
+             2,
+         )
+         global_scores, global_token_ids = select_global_top1_from_candidates(
+             gathered_candidates,
+             self.shard_size,
+         )
+-        local_start = self.vp_rank * self.max_rows_per_rank
++        local_start = self.vp_rank * active_per_rank
+         local_end = local_start + local_rows
+         return (
+             global_scores[local_start:local_end],

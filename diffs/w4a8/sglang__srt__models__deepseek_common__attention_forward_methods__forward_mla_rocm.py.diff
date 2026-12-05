@@ -1,0 +1,11 @@
+--- a/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
++++ b/sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py
+@@ -950,7 +950,7 @@
+                     and not is_kv_b_lora_active(self)
+                     and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                     and not get_parallel().dcp_enabled
+-                    and not dsa_use_prefill_cp(forward_batch)
++                    and (not dsa_use_prefill_cp(forward_batch) or os.environ.get("SGLANG_HCU_MLA_QCAT_CP", "0") == "1")
+                     and not mla_use_prefill_cp(forward_batch)
+                     and os.environ.get("SGLANG_HCU_MLA_QCAT", "0") == "1"
+                 ):

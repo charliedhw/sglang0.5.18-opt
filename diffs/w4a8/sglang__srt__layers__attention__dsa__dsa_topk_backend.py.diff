@@ -1,0 +1,26 @@
+--- a/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
++++ b/sglang/srt/layers/attention/dsa/dsa_topk_backend.py
+@@ -181,6 +181,23 @@
+                         "RAGGED topk_transform requires topk_indices_offset; "
+                         "expected extend-without-speculative metadata."
+                     )
++                if (
++                    _is_hcu
++                    and __import__("os").environ.get("SGLANG_HCU_RAGGED_TOPK_EXT", "0") == "1"
++                    and topk == 2048
++                    and logits.ndim == 2
++                    and logits.dtype == torch.float32
++                    and logits.stride(1) == 1
++                    and lengths.dtype == torch.int32
++                    and lengths.is_contiguous()
++                ):
++                    from sglang.srt.hcu_w4a8_ext_loader import get_hcu_w4a8_ext
++                    return get_hcu_w4a8_ext().ragged_topk_2048(
++                        logits,
++                        lengths,
++                        topk_indices_offset.contiguous() if topk_indices_offset is not None else None,
++                        row_starts.contiguous() if row_starts is not None else None,
++                    )
+                 return fast_topk_transform_ragged_fused(
+                     score=logits,
+                     lengths=lengths,

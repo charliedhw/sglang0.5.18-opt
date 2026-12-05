@@ -1,0 +1,21 @@
+--- a/sglang/srt/layers/moe/token_dispatcher/deepep.py
++++ b/sglang/srt/layers/moe/token_dispatcher/deepep.py
+@@ -1055,12 +1055,17 @@
+         with ctx:
+             _deepep_precompile_tp_barrier()
+             if use_groupgemm:
++                _zc = (
++                    os.environ.get("SGLANG_DEEPEP_ZERO_COPY_COMBINE", "0") == "1"
++                    and hidden_states.data_ptr()
++                    == buffer.get_next_low_latency_combine_buffer(self.handle).data_ptr()
++                )
+                 combined_hidden_states, event, hook = buffer.low_latency_combine(
+                     x=hidden_states,
+                     topk_idx=topk_ids,
+                     topk_weights=topk_weights,
+                     handle=self.handle,
+-                    zero_copy=False,
++                    zero_copy=_zc,
+                     async_finish=not self.return_recv_hook,
+                     return_recv_hook=self.return_recv_hook,
+                     **overlap_args_dict,

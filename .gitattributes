@@ -1,0 +1,9 @@
+# Ensure W4A8 optimization scripts and HIP/Python sources always checkout with LF
+install.sh text eol=lf
+uninstall.sh text eol=lf
+pd/*.sh text eol=lf
+hcu_w4a8_ext/** text eol=lf
+w4a8/** text eol=lf
+diffs/w4a8/** text eol=lf
+docs/GLM5.3_INT4_W4A8_PD_*.md text eol=lf
+README.md text eol=lf

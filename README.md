@@ -1,23 +1,93 @@
-# GLM-5.3 FP8 推理优化（SGLang 0.5.18 dtk / Hygon DCU BW1100）
+# GLM-5.3 INT4 W4A8 推理深度优化（SGLang 0.5.18 dtk / Hygon DCU BW1100）
 
-本仓库汇总 GLM-5.3 FP8（`GLM-5.3-Channel-FP8-w8a8-1015`）在 Hygon DCU（BW1100，gfx938）上的全部优化改动，包括：
+> **当前分支：`glm5.3-int4`** —— 针对 `GLM-5.3-Channel-INT4-w4a8`（固化镜像 `sglang:0.5.18-ubuntu22.04-dtk26041-py3.10-scalex40-20261204-glm53w4a8-pd-solidified`）的算子、调度与网络/通信全栈 PD 分离优化（**未开启 EPLB**）。FP8 历史分支见 `main`。
 
-- 对 SGLang 0.5.18（dtk 镜像）的补丁；
-- 新增算子包 `hcu_ops`；
-- 单机和 PD 分离两种部署的启动脚本；
-- 测试与分析工具。
+本分支整合了 `GLM-5.3-INT4 (W4A8)` 在 Hygon DCU（BW1100，`gfx938`）1P1D PD 分离部署下的全部非 EPLB 优化改动，**`bash install.sh` 一条命令编译安装并完成 GPU 逐 bit 自检，`bash uninstall.sh` 逐字节无损退回（SHA256 校验）**：
 
-工作时间 2026-10-21 ~ 11-11，在 dcu4 / dcu5 两台 8 卡节点上完成。两轮优化（10 月 decode、11 月 prefill）
-已整合，**`bash install.sh` 一条命令装全，`bash uninstall.sh` 原样退回**，见第 4 节。优化镜像
-`glm5.3_v1023` 已内置 10 月那批，此时用 `install.sh --prefill-only` 即可。
+- **新增 `hcu_w4a8_ext` 自定义 `gfx938` HIP 算子包（6 个零溢出 Kernel）**：4 层摊销物理 KV 位图去重 + Resident MLS Decode（`1.96×`，`bs=32` 单步省 `38.8 ms`）、2-pass FP16 直方图变长 TopK-2048（`2.05×`）、128-bit 向量化 BF16 KV 拼接（`7.8×`）、合并访存 656B FP8 KV 反量化（`1.37×`）、MegaMoE 融合 INT8 量化与路由 staging（`9.3×`）；
+- **网络与通信优化**：单机 EP8 Decode 启用 `ROCSHMEM_BACKEND=ipc` 走片间 HSW P2P 直连（替代 GDA IB 环回，`DeepEP low_latency` 提速 **`2.41×~2.58×`**，`bs=32` 单步省 `42.1 ms`）、Draft LM Head `vp_size=8` + `(2,2,1)` Skinny GEMM（`7.48 → 1.59 ms/step`）、Mooncake RDMA 24 线程并发传输与异常网卡隔离；
+- **Prefill 调度与框架补丁（12 个文件，全部带独立环境变量开关）**：打通 PD `LayerSplit` 下共享前缀物理 KV 去重压缩（`SGLANG_HCU_COMPACT_KV_LAYER_SPLIT=1`，90% 前缀命中吞吐 **`+27.2%~+37.8%`**）、解锁 CP8 Prefill 零拷贝 `_hcu_q_all` + `rope_qout`（省 `~43.5 ms/chunk`）、修复 PD 前缀命中下 EAGLE 接受率退化及 30s 健康探针阻塞。
 
-| 阶段 | 日期 | 内容 | 详细文档 |
+| 阶段 / 分支 | 模型权重 | 核心内容 | 详细文档 |
 |---|---|---|---|
-| 第一轮 | 10-21 | 启动参数调整，bf16 GEMM 改走 NN 布局 | `docs/GLM5.3_opt_README_20261021.md` |
-| 第二轮 | 10-22 ~ 10-23 | 新建 `hcu_ops` 算子包，13 个 sglang 补丁，分批次 1、A、B 三批 | `docs/GLM5.3_opt2_README_20261023.md` |
-| 合并报告 | 10-23 | 第一轮 + 第二轮完整报告：开关表、A/B 数据、精度 | `docs/GLM5.3_DCU_优化报告_20261023.md` |
-| PD 分离 | 10-25 ~ 10-26 | P（CP8）和 D（DP8）启动脚本；P 侧改 64K chunk 并加静态 EPLB | `docs/GLM5.3_PD分离测试与优化报告_20261026.md` |
-| **prefill 优化** | **11-10 ~ 11-11** | **paged K-cache dequant kernel 重写（12.3×）+ lightop fp8 indexer 开关；定位并修复"缓存命中反而变慢"** | **`prefill/README.md`、`docs/GLM5.3_prefill优化报告_20261111.md`** |
+| **`glm5.3-int4`（当前分支）** | **`GLM-5.3-Channel-INT4-w4a8`** | **`hcu_w4a8_ext` 6 个 HIP 算子 + 12 个 SGLang/MegaMoE 补丁 + `ROCSHMEM IPC` + `LayerSplit` 前缀 KV 压缩 + CP8 零拷贝 QCat（无 EPLB）** | **`docs/GLM5.3_INT4_W4A8_PD_优化报告_20261205.md`** |
+| `main`（历史 FP8） | `GLM-5.3-Channel-FP8-w8a8-1015` | `hcu_ops` 算子包 + 17 个 FP8 补丁 + paged K-cache dequant | `docs/GLM5.3_DCU_优化报告_20261023.md`、`docs/GLM5.3_prefill优化报告_20261111.md` |
+
+---
+
+## 1. 快速开始（安装 / 启动 / 回退）
+
+### 1.1 容器内一键安装
+
+在 Prefill 与 Decode 容器内（确保无正在运行的 `sglang serve` 进程）执行：
+
+```bash
+bash install.sh                 # 编译 hcu_w4a8_ext.so + 应用 12 个补丁 + GPU 逐 bit 自检
+bash install.sh --build         # 强制重新编译 hcu_w4a8_ext.so
+bash install.sh --no-gpu-verify # 仅编译与校验字节码（适用于无卡构建阶段）
+```
+
+### 1.2 PD 分离启动（Prefill → Decode → Router）
+
+```bash
+# 1) Prefill 节点（容器内）
+export DIST_INIT_HOST=<Prefill节点 ib7 IP>
+bash pd/p.sh
+
+# 2) Decode 节点（容器内）
+export DIST_INIT_HOST=<Decode节点 ib7 IP>
+bash pd/d.sh
+# 若使用 sglang.bench_serving --fake-prefill 单测 Decode 峰值，改跑：
+# bash pd/d_sim45.sh
+
+# 3) Router（容器内）
+export PREFILL_HOST=<Prefill节点 IP>
+export DECODE_HOST=<Decode节点 IP>
+bash pd/route.sh
+```
+
+### 1.3 一键无损回退
+
+```bash
+bash uninstall.sh               # 恢复全部 12 个文件至原始备份并通过 SHA256 逐字节校验
+```
+
+---
+
+## 2. 实测性能汇总（无 EPLB vs 基线报告）
+
+| 类别 | 场景 | 基线报告 | 优化后实测 | 提升幅度 |
+|---|---|---:|---:|---:|
+| **Decode 步时** | `bs=1` / `bs=32` | `67.5 ms` / `277.9 ms` | **`49.9 ms` / `~191 ms`** | **步速 `+35.3%` / `+45.5%`** |
+| **Prefill（90% 命中）** | `prefill90_16k_c8` | `6,032.5 tok/s`（P99 `5274 ms`） | **`8,313.3 tok/s`**（P99 **`2824 ms`**） | **吞吐 `+37.8%`，P99 TTFT `-46.5%`** |
+| **Prefill（90% 命中）** | `prefill90_16k_c16` | `7,877.4 tok/s` | **`10,018.7 tok/s`** | **吞吐 `+27.2%`，P99 TTFT `-25.6%`** |
+| **Prefill（0% 缓存）** | `prefill0_16k_c1` | `8,793.7 tok/s` | **`10,307.3 ~ 10,856.4 tok/s`** | **吞吐 `+17.2% ~ +23.5%`** |
+| **Prefill（0% 缓存）** | `prefill0_64k_c1` | `10,010.5 tok/s` | **`11,972.0 tok/s`** | **吞吐 `+19.6%`** |
+| **端到端 E2E** | `e2e_chat1k_pcoff_c1` | `50.8 tok/s`（TPOT `19.67 ms`） | **`58.23 ~ 62.80 tok/s`**（**`15.89 ms`**） | **吞吐 `+14.6% ~ +23.6%`** |
+| **端到端 E2E** | `e2e_chat1k_pcoff_c16` | `568.0 tok/s`（TPOT `25.05 ms`） | **`654.29 tok/s`**（**`21.44 ms`**） | **吞吐 `+15.2%`，TPOT `-14.4%`** |
+| **端到端 E2E** | `e2e_chat1k_pcoff_c64` | Mean TPOT `36.86 ms`（**FAIL**） | **Mean TPOT `32.78 ms`（PASS ≤35ms）** | **跨过 SLA 达标线（`-11.1%`）** |
+| **端到端 E2E** | `e2e_long16k_pcoff_c4` | `160.4 tok/s`（TTFT `6346 ms`） | **`191.65 tok/s`**（**`3625 ms`**） | **吞吐 `+19.5%`，TTFT `-42.9%`** |
+| **端到端 E2E** | `e2e_long16k_pc0.9_c16` | TPOT `24.03 ms` / P99 TTFT `3827 ms` | **`21.61 ms`** / **`2718 ms`** | **P99 TPOT `-13.5%`，P99 TTFT `-29.0%`** |
+
+---
+
+## 3. 仓库目录结构
+
+| 目录 / 文件 | 说明 |
+|---|---|
+| `install.sh` / `uninstall.sh` | **W4A8 一键编译安装 + GPU 自检 / SHA256 无损回退入口**（支持 `--legacy-fp8` 兼容旧流程） |
+| `hcu_w4a8_ext/` | **新增 `GLM-5.3-INT4 W4A8` 自定义 `gfx938` HIP 算子包**<br>`csrc/hcu_w4a8_ext.cu`：6 个零溢出 HIP Kernel 源码<br>`build_ext.py` / `setup.py`：基于 `sysconfig` 的便携式编译安装脚本（不提交 `.so` 二进制）<br>`tests/test_hcu_w4a8_ext.py`：逐 bit 一致性与集合精确性 GPU 单测 + 微基准 |
+| `w4a8/` | `patches/apply_hcu_opt_patches.py`：12 个 SGLang / MegaMoE 文件的幂等安装、校验与回退脚本<br>`patches/FILES`：被修改的 12 个目标文件清单<br>`microbench/`：`ROCSHMEM_BACKEND=ipc` 8 卡通信微基准、`Dedup+MLS` 跨度基准 |
+| `diffs/w4a8/` | 全部 12 个被修改文件相对 `glm53w4a8-pd-solidified` 原始镜像的统一 `.diff` 补丁 |
+| `pd/` | **W4A8 PD 分离生产启动脚本（无 EPLB，IP 全环境变量参数化）**：<br>`p.sh` / `p_opt.sh`（Prefill CP8 + LayerSplit + MegaMoE）<br>`d.sh` / `d_opt.sh`（Decode DP8 + EP8 + ROCSHMEM IPC + Dedup+MLS）<br>`d_sim45.sh`（Fake-prefill Decode 峰值压测入口）<br>`route.sh`（PD Router 启动脚本） |
+| `docs/` | `GLM5.3_INT4_W4A8_PD_优化报告_20261205.md` 及历史阶段优化报告 |
+| `hcu_ops/`、`patches/`、`prefill/`、`tools/` | 基础镜像内置的早期 `hcu_ops` 源码及 profiling / A/B 辅助工具集 |
+
+---
+
+## 4. 历史 FP8 优化记录（归档参考）
+
+以下章节保留自 `main` 分支（`GLM-5.3-Channel-FP8-w8a8-1015`），供对比查阅；若需在旧版 FP8 容器中执行旧版安装流程，可使用 `bash install.sh --legacy-fp8`。
 
 ## 1. 目录结构
 

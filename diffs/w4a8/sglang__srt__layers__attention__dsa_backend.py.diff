@@ -1,0 +1,270 @@
+--- a/sglang/srt/layers/attention/dsa_backend.py
++++ b/sglang/srt/layers/attention/dsa_backend.py
+@@ -465,7 +465,22 @@
+         translate = getattr(
+             self.token_to_kv_pool, "translate_main_kv_loc_to_compact", None
+         )
+-        return loc if translate is None else translate(loc)
++        if translate is None:
++            return loc
++        metadata = getattr(self, "forward_metadata", None)
++        if (
++            metadata is not None
++            and loc is metadata.page_table_1_flattened
++            and os.environ.get("SGLANG_HCU_COMPACT_KV_LAYER_SPLIT", "1") == "1"
++        ):
++            plan_obj = getattr(self.token_to_kv_pool, "_active_main_kv_page_plan", None)
++            cached = getattr(self, "_hcu_translated_pt1_entry", None)
++            if cached is not None and cached[0] is metadata and cached[1] is plan_obj:
++                return cached[2]
++            out = translate(loc)
++            self._hcu_translated_pt1_entry = (metadata, plan_obj, out)
++            return out
++        return translate(loc)
+ 
+     def _clear_prefill_kv_compact_plan(self) -> None:
+         self._prefill_kv_compact_metadata = None
+@@ -524,12 +539,21 @@
+         self, raw, flattenmap, indices, q, layer, forward_batch, attn_sink
+     ):
+         """Opt-in ordinary IFB prefix path; all other callers keep full dequant."""
++        _ls_compact_ok = (
++            os.environ.get("SGLANG_HCU_COMPACT_KV_LAYER_SPLIT", "1") == "1"
++            and self._prefill_kv_compact_model
++            and effective_forward_mode(forward_batch) == ForwardMode.EXTEND
++            and forward_batch.attn_cp_metadata is not None
++            and forward_batch.extend_prefix_lens_cpu is not None
++            and any(forward_batch.extend_prefix_lens_cpu)
++            and self.dsa_prefill_impl == "flashmla_sparse"
++        )
+         if not (
+             (
+                 envs.SGLANG_GLM_OPT_PREFILL.get()
+                 or envs.SGLANG_GLM_PREFILL_PHYSICAL_KV_COMPACT.get()
+             )
+-            and self._glm_prefill_ep_gather_k8_eligible
++            and (self._glm_prefill_ep_gather_k8_eligible or _ls_compact_ok)
+         ):
+             return None
+         from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+@@ -547,7 +571,7 @@
+             and raw.shape[-1] == 656
+             and raw.is_contiguous()
+             and raw.data_ptr() % 16 == 0
+-            and flattenmap is metadata.page_table_1_flattened
++            and (flattenmap is metadata.page_table_1_flattened or (getattr(self, "_hcu_translated_pt1_entry", None) is not None and self._hcu_translated_pt1_entry[0] is metadata and flattenmap is self._hcu_translated_pt1_entry[2]))
+             and flattenmap.is_contiguous()
+             and flattenmap.dtype in (torch.int32, torch.int64)
+             and 0 < flattenmap.numel() <= torch.iinfo(torch.int32).max
+@@ -601,8 +625,18 @@
+         if not plan.has_duplicates:
+             return None
+         # Never cache layer values or rewrite the producer's shared TopK.
+-        compact_kv = dequantize_k_cache_paged(raw, plan.physical_rows)
+-        compact_indices = remap_physical_kv_indices(indices, plan)
++        if os.environ.get("SGLANG_HCU_FAST_KV_OPS", "0") == "1" and raw.shape[-1] == 656 and plan.physical_rows.dtype == torch.int32:
++            from sglang.srt.hcu_w4a8_ext_loader import get_hcu_w4a8_ext
++            compact_kv = get_hcu_w4a8_ext().paged_dequant_fast(raw, plan.physical_rows)
++        else:
++            compact_kv = dequantize_k_cache_paged(raw, plan.physical_rows)
++        _idx_key = (id(metadata), id(plan), indices.data_ptr(), indices._version)
++        _idx_cache = getattr(self, "_hcu_compact_idx_cache", None)
++        if getattr(layer, "reuse_topk_indices", False) and _idx_cache is not None and _idx_cache[0] == _idx_key:
++            compact_indices = _idx_cache[1]
++        else:
++            compact_indices = remap_physical_kv_indices(indices, plan)
++            self._hcu_compact_idx_cache = (_idx_key, compact_indices)
+         return compact_kv, compact_indices
+ 
+     def __init__(
+@@ -2756,17 +2790,44 @@
+                         attn_sink,
+                     )
+                     if compact is None:
+-                        kv_cache = dequantize_k_cache_paged(
+-                            kv_cache, page_table_1_flattened
+-                        )
++                        if os.environ.get("SGLANG_HCU_FAST_KV_OPS", "0") == "1" and kv_cache.shape[-1] == 656 and page_table_1_flattened.dtype == torch.int32:
++                            from sglang.srt.hcu_w4a8_ext_loader import get_hcu_w4a8_ext
++                            kv_cache = get_hcu_w4a8_ext().paged_dequant_fast(kv_cache, page_table_1_flattened)
++                        else:
++                            kv_cache = dequantize_k_cache_paged(
++                                kv_cache, page_table_1_flattened
++                            )
+                     else:
+                         kv_cache, page_table_1 = compact
+                         preserve_indices_order = True
+                 else:
+-                    kv_cache = _cat([k, k_rope], dim=-1)
++                    if (
++                        os.environ.get("SGLANG_HCU_FAST_KV_OPS", "0") == "1"
++                        and k.dtype == torch.bfloat16
++                        and k_rope.dtype == torch.bfloat16
++                        and k.shape[-1] == 512
++                        and k_rope.shape[-1] == 64
++                        and k.stride(-1) == 1
++                        and k_rope.stride(-1) == 1
++                    ):
++                        from sglang.srt.hcu_w4a8_ext_loader import get_hcu_w4a8_ext
++                        kv_cache = get_hcu_w4a8_ext().fast_cat_kv_bf16(k, k_rope)
++                    else:
++                        kv_cache = _cat([k, k_rope], dim=-1)
+ 
+             if q_rope is not None:
+-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
++                if (
++                    q_nope.ndim == 3
++                    and q_rope.ndim == 3
++                    and q_nope.shape[:-1] == q_rope.shape[:-1]
++                    and (q_nope.shape[-1], q_rope.shape[-1]) == (512, 64)
++                    and q_nope.dtype == q_rope.dtype == torch.bfloat16
++                    and q_nope.stride() == q_rope.stride() == (q_nope.shape[1] * 576, 576, 1)
++                    and q_rope.data_ptr() == q_nope.data_ptr() + 1024
++                ):
++                    q_all = q_nope.as_strided((q_nope.shape[0], q_nope.shape[1], 576), (q_nope.shape[1] * 576, 576, 1))
++                else:
++                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+             skip_reused_topk_sort = (
+                 _is_hcu
+                 and envs.SGLANG_DSA_HCU_REUSE_SORTED_TOPK.get()
+@@ -3746,6 +3807,140 @@
+             lse = lse.unsqueeze(-1)
+             # sparse_prefill_fwd returns base-2 LSE, unlike dense FlashMLA.
+             lse_is_base2 = True
++        elif (
++            _is_hcu
++            and self._prefill_kv_compact_model
++            and os.environ.get("SGLANG_HCU_DEDUP_MLA_DECODE", "0") == "1"
++            and is_decode_family
++            and not return_lse
++            and q_input.dtype == torch.bfloat16
++            and q_input.shape[1] == 1
++            and q_input.shape[-1] == 576
++            and v_head_dim == 512
++            and self.kv_cache_dim == 656
++            and self.dsa_index_topk == 2048
++            and kv_cache.is_contiguous()
++            and indices.dtype == torch.int32
++            and indices.is_contiguous()
++            and q_input.shape[0] <= int(os.environ.get("SGLANG_HCU_DEDUP_MLA_MAX_M", "192"))
++            and (
++                not torch.cuda.is_current_stream_capturing()
++                or q_input.shape[0] >= int(os.environ.get("SGLANG_HCU_DEDUP_MLA_MIN_M", "48"))
++            )
++        ):
++            from sglang.srt.hcu_w4a8_ext_loader import get_hcu_w4a8_ext
++            ext = get_hcu_w4a8_ext()
++            m_q = q_input.shape[0]
++            max_m_cfg = int(os.environ.get("SGLANG_HCU_DEDUP_MLA_MAX_M", "192"))
++            total_slots = kv_cache.shape[0] * self.real_page_size
++            max_cap = min(total_slots, max_m_cfg * 2048)
++            ws_key = (total_slots, max_m_cfg, q_input.device)
++            if getattr(self, "_dedup_ws_key", None) != ws_key:
++                if torch.cuda.is_current_stream_capturing():
++                    _alloc_s = getattr(self, "_dedup_alloc_stream", None)
++                    if _alloc_s is None:
++                        _alloc_s = torch.cuda.Stream(device=q_input.device)
++                        self._dedup_alloc_stream = _alloc_s
++                    with torch.cuda.stream(_alloc_s):
++                        self._dedup_bitmap = torch.zeros(
++                            ((total_slots + 31) // 32,), dtype=torch.int32, device=q_input.device
++                        )
++                        self._dedup_p2c = torch.zeros(
++                            (total_slots,), dtype=torch.int32, device=q_input.device
++                        )
++                        self._dedup_c2p = torch.zeros(
++                            (max_cap,), dtype=torch.int32, device=q_input.device
++                        )
++                        self._dedup_ucnt = torch.zeros(
++                            (1,), dtype=torch.int32, device=q_input.device
++                        )
++                        self._dedup_idx_out = torch.empty(
++                            (max_m_cfg, 2048), dtype=torch.int32, device=q_input.device
++                        )
++                        self._dedup_kv_ws = torch.empty(
++                            (max_cap, 1, 576), dtype=torch.bfloat16, device=q_input.device
++                        )
++                    _alloc_s.synchronize()
++                else:
++                    self._dedup_bitmap = torch.zeros(
++                        ((total_slots + 31) // 32,), dtype=torch.int32, device=q_input.device
++                    )
++                    self._dedup_p2c = torch.zeros(
++                        (total_slots,), dtype=torch.int32, device=q_input.device
++                    )
++                    self._dedup_c2p = torch.zeros(
++                        (max_cap,), dtype=torch.int32, device=q_input.device
++                    )
++                    self._dedup_ucnt = torch.zeros(
++                        (1,), dtype=torch.int32, device=q_input.device
++                    )
++                    self._dedup_idx_out = torch.empty(
++                        (max_m_cfg, 2048), dtype=torch.int32, device=q_input.device
++                    )
++                    self._dedup_kv_ws = torch.empty(
++                        (max_cap, 1, 576), dtype=torch.bfloat16, device=q_input.device
++                    )
++                self._dedup_ws_key = ws_key
++                self._dedup_last_sig = None
++
++            if m_q < int(os.environ.get("SGLANG_HCU_DEDUP_MLA_MIN_M", "48")):
++                o, lse = flash_mla_with_kvcache(
++                    q=q_input,
++                    k_cache=kv_cache,
++                    cache_seqlens=cache_seqlens,
++                    head_dim_v=v_head_dim,
++                    tile_scheduler_metadata=flashmla_metadata.flashmla_metadata,
++                    num_splits=flashmla_metadata.num_splits,
++                    softmax_scale=sm_scale,
++                    indices=indices,
++                    block_table=torch.empty(
++                        (q_input.shape[0], 0), dtype=torch.int32, device=q_input.device
++                    ),
++                    is_fp8_kvcache=True,
++                )
++            else:
++                flash_mla_sparse_fwd = get_flashmla_op(
++                    "flash_mla_sparse_fwd", is_hcu=_is_hcu
++                )
++                cur_max_u = min(total_slots, m_q * 2048)
++                idx_2d = indices[:, 0, :]
++                idx_out_v = self._dedup_idx_out[:m_q]
++                c2p_v = self._dedup_c2p[:cur_max_u]
++                kv_ws_v = self._dedup_kv_ws[:cur_max_u]
++                sig = (idx_2d.data_ptr(), m_q, torch.cuda.is_current_stream_capturing())
++                can_reuse = (
++                    bool(getattr(layer, "reuse_topk_indices", False))
++                    and getattr(self, "_dedup_last_sig", None) == sig
++                )
++                if not can_reuse:
++                    ext.dedup_prepare_and_gather(
++                        kv_cache,
++                        idx_2d,
++                        self._dedup_bitmap,
++                        self._dedup_p2c,
++                        c2p_v,
++                        self._dedup_ucnt,
++                        idx_out_v,
++                        kv_ws_v.squeeze(1),
++                    )
++                    self._dedup_last_sig = sig
++                else:
++                    ext.gather_only_dequant(
++                        kv_cache,
++                        c2p_v,
++                        self._dedup_ucnt,
++                        kv_ws_v.squeeze(1),
++                    )
++                o, _, lse = flash_mla_sparse_fwd(
++                    q=q_input[:, 0],
++                    kv=kv_ws_v,
++                    indices=idx_out_v.unsqueeze(1),
++                    sm_scale=sm_scale,
++                    d_v=v_head_dim,
++                )
++                o = o.unsqueeze(1)
++                lse = lse.unsqueeze(-1)
++                lse_is_base2 = True
+         else:
+             o, lse = flash_mla_with_kvcache(
+                 q=q_input,

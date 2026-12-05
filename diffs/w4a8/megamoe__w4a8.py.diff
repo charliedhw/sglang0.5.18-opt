@@ -1,0 +1,111 @@
+--- a/megamoe/w4a8.py
++++ b/megamoe/w4a8.py
+@@ -31,7 +31,14 @@
+     fused_shape = ((hidden == 4096 and ids.shape[1] == 6)
+                    or (hidden == 6144 and ids.shape[1] == 8
+                        and os.environ.get("MEGAMOE_W4A8_FUSED_STAGE", "1") == "1"))
+-    if (x.dtype == torch.bfloat16 and fused_shape and x.is_contiguous()
++    if (x.dtype == torch.bfloat16 and hidden == 6144 and ids.shape[1] == 8
++            and os.environ.get("SGLANG_HCU_HIP_STAGE_W4A8", "1") == "1"
++            and x.is_contiguous() and ids.is_contiguous() and weights.is_contiguous()
++            and ids.dtype in (torch.int32, torch.int64) and weights.dtype == torch.float32
++            and buffer.topk_idx.dtype == torch.int32 and buffer.topk_weights.dtype == torch.float32):
++        from sglang.srt.hcu_w4a8_ext_loader import get_hcu_w4a8_ext
++        get_hcu_w4a8_ext().stage_w4a8_6144_k8(x, ids, weights, buffer.x, buffer.x_sf, buffer.topk_idx, buffer.topk_weights)
++    elif (x.dtype == torch.bfloat16 and fused_shape and x.is_contiguous()
+             and ids.is_contiguous() and weights.is_contiguous()):
+         from ._w4a8_staging import stage_inputs
+         stage_inputs(x, ids, weights, buffer)
+@@ -177,7 +184,7 @@
+     _check_weights(l1_weights, local_experts, 2 * intermediate, hidden, y.device)
+     _check_weights(l2_weights, local_experts, hidden, intermediate, y.device)
+     args = (ranks, p.num_experts, p.num_max_tokens_per_rank, p.num_topk, hidden, rank)
+-    rank_partials = (p.num_topk == 6 and combine_group_map is None and
++    rank_partials = (p.num_topk in (6, 8) and combine_group_map is None and
+                      os.environ.get("MEGAMOE_W4A8_RANK_PARTIALS", "1") == "1")
+     # Allocate once for the fixed barrier bucket; GEMM/activation use a
+     # per-shape prefix view sized to this capture's token count.
+@@ -187,8 +194,9 @@
+         intermediate=intermediate, alignment=alignment, device=y.device,
+         rank_partials=rank_partials, route_capacity=barrier_capacity,
+     )
++    _graph_row_tokens = barrier_capacity if os.environ.get("SGLANG_ALLOW_MEGAMOE_DECODE_GRAPH", "0") == "1" else tokens
+     need_rows = _w4a8_max_workspace_rows(
+-        ranks, tokens, p.num_topk, local_experts, alignment
++        ranks, _graph_row_tokens, p.num_topk, local_experts, alignment
+     )
+     if need_rows > alloc_rows:
+         raise ValueError(
+@@ -257,7 +265,7 @@
+     )
+     if rank_partials:
+         w4a8_ext.scatter_rank_partials(
+-            p.buffer, inverse, route_weights, down_w, *args
++            p.buffer, inverse, route_weights, down_w, *args, scan_tokens=barrier_capacity
+         )
+     else:
+         w4a8_ext.scatter_routes(
+@@ -268,7 +276,8 @@
+     # Combine only this shape's rows; runtime_num_tokens gates peer visibility.
+     w4a8_ext.combine_routes(
+         p.buffer, combine_group_map, y, *args,
+-        os.environ.get("MEGAMOE_W4A8_COMPACT_COMBINE", "1") == "1", rank_partials)
++        os.environ.get("MEGAMOE_W4A8_COMPACT_COMBINE", "1") == "1", rank_partials,
++        barrier_capacity)
+     if not reuse_combine:
+         rank_barrier(p, rank_idx=rank, num_ranks=ranks, barrier_signal_slot_base=18)
+ 
+@@ -409,11 +418,8 @@
+         launch_rows = max(active, alignment)
+         need_cap = launch_rows
+     else:
+-        if activation_clamp is not None:
++        if activation_clamp is not None or os.environ.get("MEGAMOE_W4A8_DEVICE_ROWS", "0") == "1":
+             device_rows = True
+-        # Each peer contributes up to scan_tokens tokens. Balanced EP rows
+-        # are about ranks * scan_tokens * topk / ranks, i.e. scan * topk.
+-        # This expected floor is still not a bound for skewed routing.
+         expected = max(
+             alignment * 64,
+             scan_tokens * p.num_topk,
+@@ -422,10 +428,13 @@
+         prev_scan = getattr(p, "_w4a8_last_scan_tokens", None)
+         scan_jump = prev_scan is not None and scan_tokens > max(prev_scan * 2, prev_scan + 512)
+         p._w4a8_last_scan_tokens = scan_tokens
+-        # Keep scan_jump .item() — dropping it inflated barrier more than it saved.
+-        # Measured path launches near active (not soft_floor). Estimate path uses
+-        # 2× the last measured rows so a hotter layer still fits.
+-        if est is None or scan_jump:
++        if os.environ.get("MEGAMOE_W4A8_NO_SCAN_SYNC", "0") == "1" and device_rows:
++            if est is None or scan_jump:
++                launch_rows = _quantum_rows(min(worst, max(soft_floor * 2, alignment * 64)))
++            else:
++                launch_rows = _quantum_rows(
++                    max(int(est * 1.5) + 4 * alignment, soft_floor))
++        elif est is None or scan_jump:
+             active = int(offsets[-1].item())
+             p._w4a8_launch_rows_est = active
+             launch_rows = _quantum_rows(max(active + 8 * alignment, alignment * 64))
+@@ -497,12 +506,21 @@
+         from lightop import fuse_silu_mul_clamp_quant
+         from lightop.activation import fuse_silu_mul_quant
+ 
+-        if device_rows:
++        if device_rows and activation_clamp is not None:
+             from lightop import fuse_silu_mul_clamp_quant_ep
+             fuse_silu_mul_clamp_quant_ep(
+                 gate_up_w.unsqueeze(0), float(activation_clamp), offsets[-1:],
+                 expect_m=min(launch_rows, 4096), output=act_w.unsqueeze(0),
+                 scales=act_scale_w.unsqueeze(0))
++        elif device_rows:
++            from lightop import fuse_silu_mul_quant as _fuse_silu_mul_quant_dev
++            _fuse_silu_mul_quant_dev(
++                gate_up_w,
++                num_local_tokens_tensor=offsets[-1:],
++                expect_m=min(launch_rows, max(4096, scan_tokens * p.num_topk)),
++                output=act_w,
++                scales=act_scale_w,
++            )
+         elif activation_clamp is None:
+             act_w, act_scale_w = fuse_silu_mul_quant(gate_up_w)
+         else:

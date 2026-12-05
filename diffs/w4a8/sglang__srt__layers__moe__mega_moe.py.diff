@@ -1,0 +1,29 @@
+--- a/sglang/srt/layers/moe/mega_moe.py
++++ b/sglang/srt/layers/moe/mega_moe.py
+@@ -386,7 +386,7 @@
+         overlap_stream is not None
+         and moe.num_fused_shared_experts == 0
+         and num_tokens > 0
+-        and (get_is_capture_mode() or eager_w4a8_overlap)
++        and ((get_is_capture_mode() and os.getenv("SGLANG_MEGAMOE_GRAPH_OVERLAP", "0") == "1") or eager_w4a8_overlap)
+     )
+ 
+     if sbo_overlap_flag:
+@@ -758,7 +758,7 @@
+         )
+ 
+     if num_tokens > 0:
+-        if not is_graph_capture:
++        if not is_graph_capture or os.getenv("SGLANG_MEGAMOE_FUSED_STAGE_GRAPH", "1") == "1":
+             _stage_w4a8_inputs(hidden_states, topk_ids, topk_weights, buf)
+         else:
+             qx, scale = per_token_quant_int8(hidden_states)
+@@ -817,7 +817,7 @@
+         raise ValueError(
+             "W4A8 MegaMoE supports offline EPLB via --init-expert-location; online EPLB is unsupported"
+         )
+-    if not args.disable_cuda_graph:
++    if not args.disable_cuda_graph and os.getenv("SGLANG_ALLOW_MEGAMOE_DECODE_GRAPH", "0") != "1":
+         raise ValueError("W4A8 MegaMoE prefill currently requires --disable-cuda-graph")
+     # The loader has already placed logical experts into the static physical
+     # slots. Repack each slot independently without changing expert order.

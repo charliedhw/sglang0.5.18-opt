@@ -1,0 +1,11 @@
+--- a/sglang/srt/models/deepseek_common/glm_prefill_kv_fusion.py
++++ b/sglang/srt/models/deepseek_common/glm_prefill_kv_fusion.py
+@@ -62,7 +62,7 @@
+         and type(pool) in (DSATokenToKVPool, LayerSplitDSATokenToKVPool)
+         and pool.dsa_kv_cache_store_fp8
+         and pool.kv_cache_dim == 656
+-        and pool.layer_transfer_counter is None
++        and (pool.layer_transfer_counter is None or __import__("os").environ.get("SGLANG_GLM_ALLOW_PD_FUSED_KV", "0") == "1")
+         and backend.hisparse_coordinator is None
+         and type(norm) is RMSNorm
+         and not norm.cast_x_before_out_mul

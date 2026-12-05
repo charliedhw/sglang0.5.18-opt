@@ -1,0 +1,26 @@
+--- a/sglang/srt/disaggregation/prefill.py
++++ b/sglang/srt/disaggregation/prefill.py
+@@ -2228,11 +2228,22 @@
+             # at the same loc as main KV on the same page_size).
+             payloads = {StateType.PD_HIDDEN: _pd_hidden_payload}
+             if last_chunk:
++                def _dsa_kv_pages_payload():
++                    start = (
++                        int(req.disagg_decode_prefix_len or 0)
++            if __import__("os").environ.get("SGLANG_HCU_DSA_DELTA_STATE", "0") == "1"
++                        else 0
++                    )
++                    kv_indices_dsa = self.req_to_token_pool.req_to_token[
++                        req.req_pool_idx, start:seq_len
++                    ]
++                    return kv_to_page_indices(kv_indices_dsa, page_size)
++
+                 payloads.update(
+                     {
+                         StateType.MAMBA: _mamba_payload,
+                         StateType.SWA: _swa_payload,
+-                        StateType.DSA: _full_kv_pages_payload,
++                        StateType.DSA: _dsa_kv_pages_payload,
+                         StateType.MINIMAX_INDEX_K: _full_kv_pages_payload,
+                         StateType.SWA_RING: _swa_ring_payload,
+                         StateType.C128_STATE: _c128_state_payload,
