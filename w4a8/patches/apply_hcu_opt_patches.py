@@ -84,7 +84,7 @@ def ensure_backups():
             print(f"[backup] saved pristine {p} -> {bp}")
 
 
-def restore_from_backups():
+def restore_from_backups(remove_ext: bool = False):
     ts = time.strftime("%Y%m%d_%H%M%S")
     restored = 0
     for p in TARGETS:
@@ -103,6 +103,10 @@ def restore_from_backups():
     if os.path.exists(LOADER_PATH):
         os.remove(LOADER_PATH)
         print(f"[revert] removed {LOADER_REL}")
+    ext_so = os.path.join(PURELIB, "hcu_w4a8_ext.so")
+    if remove_ext and os.path.exists(ext_so):
+        os.remove(ext_so)
+        print("[revert] removed hcu_w4a8_ext.so from site-packages")
     print(f"REVERT COMPLETE: {restored} files verified byte-identical to pristine backups.")
 
 
@@ -117,17 +121,35 @@ def target(rel: str) -> str:
     return os.path.join(PURELIB, rel)
 
 
-def apply_all():
+def apply_all(scope: str = "all"):
+    assert scope in ("all", "prefill", "decode"), f"Invalid scope: {scope}"
+    do_prefill = scope in ("all", "prefill")
+    do_decode = scope in ("all", "decode")
+
     ensure_backups()
-    # Always start from pristine backups so --apply is 100% idempotent
+    # Always start from pristine backups so --apply (and switching --scope) is 100% idempotent
     for p in TARGETS:
         shutil.copy2(backup_path(p), p)
 
     with open(LOADER_PATH, "w", encoding="utf-8") as f:
         f.write(LOADER_CODE)
     py_compile.compile(LOADER_PATH, doraise=True)
-    print(f"[apply] wrote {LOADER_REL}")
+    print(f"[apply] wrote {LOADER_REL} (scope={scope})")
 
+    if do_decode:
+        _apply_decode_vp_and_deepep()
+    _apply_dsa_backend(do_prefill=do_prefill, do_decode=do_decode)
+    _apply_dsa_topk()
+    if do_prefill:
+        _apply_prefill_megamoe_and_fusion()
+    if do_decode:
+        _apply_decode_disagg()
+    if do_prefill:
+        _apply_prefill_disagg_and_qcat()
+    print(f"ALL INT4/W4A8 PATCHES APPLIED SUCCESSFULLY (scope={scope}).")
+
+
+def _apply_decode_vp_and_deepep():
     # 1. draft_lm_head_vp.py: tune (19360, 6144) skinny config + optional graph-bucket row slicing
     p = target("sglang/srt/speculative/draft_lm_head_vp.py")
     s = open(p, encoding="utf-8").read()
@@ -338,6 +360,8 @@ def apply_all():
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
 
+
+def _apply_dsa_backend(do_prefill: bool, do_decode: bool):
     # 3. dsa_backend.py: 4-layer amortized Dedup+MLS decode + LayerSplit physical KV compact + zero-copy q_all + fast_cat_kv_bf16 + paged_dequant_fast
     p = target("sglang/srt/layers/attention/dsa_backend.py")
     s = open(p, encoding="utf-8").read()
@@ -366,7 +390,8 @@ def apply_all():
             self._hcu_translated_pt1_entry = (metadata, plan_obj, out)
             return out
         return translate(loc)"""
-    s = replace_once(s, old_trans, new_trans, "dsa_cache_translated_pt1")
+    if do_prefill:
+        s = replace_once(s, old_trans, new_trans, "dsa_cache_translated_pt1")
 
     old_cmp_gate = """        if not (
             (
@@ -393,14 +418,14 @@ def apply_all():
             and (self._glm_prefill_ep_gather_k8_eligible or _ls_compact_ok)
         ):
             return None"""
-    s = replace_once(s, old_cmp_gate, new_cmp_gate, "dsa_compact_ls_gate")
-
-    s = replace_once(
-        s,
-        "            and flattenmap is metadata.page_table_1_flattened",
-        '            and (flattenmap is metadata.page_table_1_flattened or (getattr(self, "_hcu_translated_pt1_entry", None) is not None and self._hcu_translated_pt1_entry[0] is metadata and flattenmap is self._hcu_translated_pt1_entry[2]))',
-        "dsa_compact_ls_flattenmap",
-    )
+    if do_prefill:
+        s = replace_once(s, old_cmp_gate, new_cmp_gate, "dsa_compact_ls_gate")
+        s = replace_once(
+            s,
+            "            and flattenmap is metadata.page_table_1_flattened",
+            '            and (flattenmap is metadata.page_table_1_flattened or (getattr(self, "_hcu_translated_pt1_entry", None) is not None and self._hcu_translated_pt1_entry[0] is metadata and flattenmap is self._hcu_translated_pt1_entry[2]))',
+            "dsa_compact_ls_flattenmap",
+        )
 
     old_cmp_body = """        compact_kv = dequantize_k_cache_paged(raw, plan.physical_rows)
         compact_indices = remap_physical_kv_indices(indices, plan)
@@ -418,7 +443,8 @@ def apply_all():
             compact_indices = remap_physical_kv_indices(indices, plan)
             self._hcu_compact_idx_cache = (_idx_key, compact_indices)
         return compact_kv, compact_indices"""
-    s = replace_once(s, old_cmp_body, new_cmp_body, "dsa_compact_dequant")
+    if do_prefill:
+        s = replace_once(s, old_cmp_body, new_cmp_body, "dsa_compact_dequant")
 
     old_pref_kv = """                    if compact is None:
                         kv_cache = dequantize_k_cache_paged(
@@ -471,7 +497,8 @@ def apply_all():
                     q_all = q_nope.as_strided((q_nope.shape[0], q_nope.shape[1], 576), (q_nope.shape[1] * 576, 576, 1))
                 else:
                     q_all = concat_mla_absorb_q_general(q_nope, q_rope)"""
-    s = replace_once(s, old_pref_kv, new_pref_kv, "dsa_prefill_fast_kv")
+    if do_prefill:
+        s = replace_once(s, old_pref_kv, new_pref_kv, "dsa_prefill_fast_kv")
 
     old_mla_dec = """        else:
             o, lse = flash_mla_with_kvcache(
@@ -639,11 +666,14 @@ def apply_all():
                 ),
                 is_fp8_kvcache=True,
             )"""
-    s = replace_once(s, old_mla_dec, new_mla_dec, "dsa_dedup_mla_decode")
+    if do_decode:
+        s = replace_once(s, old_mla_dec, new_mla_dec, "dsa_dedup_mla_decode")
     open(p, "w", encoding="utf-8").write(s)
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
 
+
+def _apply_dsa_topk():
     # 4. dsa_topk_backend.py: 2-pass FP16 coarse histogram Ragged TopK
     p = target("sglang/srt/layers/attention/dsa/dsa_topk_backend.py")
     s = open(p, encoding="utf-8").read()
@@ -683,6 +713,8 @@ def apply_all():
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
 
+
+def _apply_prefill_megamoe_and_fusion():
     # 5. megamoe/w4a8.py: fast HIP stage_w4a8_6144_k8 + zero-host-sync device_rows
     p = target("megamoe/w4a8.py")
     s = open(p, encoding="utf-8").read()
@@ -828,6 +860,8 @@ def apply_all():
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
 
+
+def _apply_decode_disagg():
     # 8. batch_result_processor.py: prompt radix donation on quick-finish prebuilt requests
     p = target("sglang/srt/managers/scheduler_components/batch_result_processor.py")
     s = open(p, encoding="utf-8").read()
@@ -876,6 +910,8 @@ def apply_all():
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
 
+
+def _apply_prefill_disagg_and_qcat():
     p = target("sglang/srt/disaggregation/prefill.py")
     s = open(p, encoding="utf-8").read()
     old_pre_dsa = """                payloads.update(
@@ -916,22 +952,32 @@ def apply_all():
     open(p, "w", encoding="utf-8").write(s)
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
-    print("ALL 12 PATCHES APPLIED AND BYTE-COMPILED SUCCESSFULLY.")
 
 
-def verify_all():
+def verify_all(scope: str = "all"):
+    assert scope in ("all", "prefill", "decode"), f"Invalid scope: {scope}"
+    do_prefill = scope in ("all", "prefill")
+    do_decode = scope in ("all", "decode")
+
     checks = [
         (LOADER_REL, "get_hcu_w4a8_ext"),
-        ("sglang/srt/speculative/draft_lm_head_vp.py", "(19360, 6144): (2, 2, 1)"),
-        ("sglang/srt/layers/moe/token_dispatcher/deepep.py", "SGLANG_DEEPEP_ZERO_COPY_COMBINE"),
-        ("sglang/srt/layers/moe/ep_moe/layer.py", "_cand.is_contiguous()"),
-        ("sglang/srt/layers/attention/dsa_backend.py", "SGLANG_HCU_DEDUP_MLA_DECODE"),
-        ("sglang/srt/layers/attention/dsa_backend.py", "SGLANG_HCU_COMPACT_KV_LAYER_SPLIT"),
         ("sglang/srt/layers/attention/dsa/dsa_topk_backend.py", "SGLANG_HCU_RAGGED_TOPK_EXT"),
-        ("megamoe/w4a8.py", "stage_w4a8_6144_k8"),
-        ("sglang/srt/layers/moe/mega_moe.py", "SGLANG_MEGAMOE_FUSED_STAGE_GRAPH"),
-        ("sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py", "SGLANG_HCU_MLA_QCAT_CP"),
     ]
+    if do_decode:
+        checks.extend([
+            ("sglang/srt/speculative/draft_lm_head_vp.py", "(19360, 6144): (2, 2, 1)"),
+            ("sglang/srt/layers/moe/token_dispatcher/deepep.py", "SGLANG_DEEPEP_ZERO_COPY_COMBINE"),
+            ("sglang/srt/layers/moe/ep_moe/layer.py", "_cand.is_contiguous()"),
+            ("sglang/srt/layers/attention/dsa_backend.py", "SGLANG_HCU_DEDUP_MLA_DECODE"),
+        ])
+    if do_prefill:
+        checks.extend([
+            ("sglang/srt/layers/attention/dsa_backend.py", "SGLANG_HCU_COMPACT_KV_LAYER_SPLIT"),
+            ("megamoe/w4a8.py", "stage_w4a8_6144_k8"),
+            ("sglang/srt/layers/moe/mega_moe.py", "SGLANG_MEGAMOE_FUSED_STAGE_GRAPH"),
+            ("sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py", "SGLANG_HCU_MLA_QCAT_CP"),
+        ])
+
     fail = 0
     for rel, marker in checks:
         p = target(rel)
@@ -947,7 +993,7 @@ def verify_all():
             py_compile.compile(p, doraise=True)
     if fail:
         sys.exit(f"verify fail={fail}")
-    print(f"verify fail=0 ({len(checks)} patch checks passed)")
+    print(f"verify fail=0 ({len(checks)} patch checks passed, scope={scope})")
 
 
 if __name__ == "__main__":
@@ -956,10 +1002,21 @@ if __name__ == "__main__":
     g.add_argument("--apply", action="store_true")
     g.add_argument("--revert", action="store_true")
     g.add_argument("--verify", action="store_true")
+    ap.add_argument(
+        "--scope",
+        choices=("all", "prefill", "decode"),
+        default="all",
+        help="INT4 patch scope: all (default), prefill, or decode",
+    )
+    ap.add_argument(
+        "--remove-ext",
+        action="store_true",
+        help="Also remove hcu_w4a8_ext.so from site-packages on --revert",
+    )
     args = ap.parse_args()
     if args.apply:
-        apply_all()
+        apply_all(scope=args.scope)
     elif args.revert:
-        restore_from_backups()
+        restore_from_backups(remove_ext=args.remove_ext)
     else:
-        verify_all()
+        verify_all(scope=args.scope)

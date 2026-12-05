@@ -108,7 +108,13 @@
 ```bash
 git clone -b glm5.3-int4 https://github.com/charliedhw/sglang0.5.18-opt.git
 cd sglang0.5.18-opt
-bash install.sh
+
+# 默认（等价于 --int4-only）：仅安装 GLM-5.3-INT4 (W4A8) 优化算子与补丁，不触碰 legacy_fp8/
+bash install.sh --int4-only
+
+# 可选按节点角色独立安装 INT4 补丁：
+bash install.sh --int4-prefill-only   # 仅在 Prefill 容器安装 INT4 Prefill 补丁 + hcu_w4a8_ext.so
+bash install.sh --int4-decode-only    # 仅在 Decode 容器安装 INT4 Decode 补丁 + hcu_w4a8_ext.so
 ```
 
 `install.sh` 会自动完成：
@@ -138,7 +144,7 @@ bash pd/route.sh
 ### 4.3 一键无损回退
 
 ```bash
-bash uninstall.sh
+bash uninstall.sh --int4-only         # 仅无损回退 INT4 W4A8 补丁（默认即为 --int4-only）
 ```
 
 回退脚本会将当前已打补丁文件快照保存至 `pre_restore_<timestamp>`，从原始备份恢复全部 12 个文件，并执行 **SHA256 逐字节一致性校验**。
