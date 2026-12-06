@@ -127,7 +127,47 @@
              skip_reused_topk_sort = (
                  _is_hcu
                  and envs.SGLANG_DSA_HCU_REUSE_SORTED_TOPK.get()
-@@ -3746,6 +3807,140 @@
+@@ -3174,6 +3235,21 @@
+             raise RuntimeError(
+                 "Compact KV cannot fall back to a sorting FlashMLA wrapper"
+             )
++        _use_hcu_mls_prefill = (
++            _is_hcu
++            and os.environ.get("SGLANG_HCU_MLS_RESIDENT_PREFILL", "1") == "1"
++            and attn_sink is None
++            and v_head_dim == 512
++            and q_input.ndim == 3
++            and tuple(q_input.shape[1:]) == (64, 576)
++            and kv_cache.ndim == 3
++            and tuple(kv_cache.shape[1:]) == (1, 576)
++            and 0 < kv_cache.stride(0) < 8192
++            and tuple(indices_input.shape) == (num_tokens, 1, 2048)
++            and q_input.dtype == kv_cache.dtype == torch.bfloat16
++            and q_input.stride(-1) == kv_cache.stride(-1) == indices_input.stride(-1) == 1
++        )
++        _eff_topk_length = None if _use_hcu_mls_prefill else topk_length
+         if raw_sparse_prefill_fwd is not None:
+             o, _, lse = raw_sparse_prefill_fwd(
+                 q_input,
+@@ -3184,7 +3260,7 @@
+                 # HYV4's per-head learnable attention sink: the kernel folds
+                 # the virtual-key logit into the online softmax denominator.
+                 attn_sink,
+-                topk_length,
++                _eff_topk_length,
+             )
+         else:
+             o, _, lse = flash_mla_sparse_fwd(
+@@ -3194,7 +3270,7 @@
+                 sm_scale=sm_scale,
+                 d_v=v_head_dim,
+                 attn_sink=attn_sink,
+-                topk_length=topk_length,
++                topk_length=_eff_topk_length,
+             )
+ 
+         # Trim output back to original num_heads if we padded
+@@ -3746,6 +3822,140 @@
              lse = lse.unsqueeze(-1)
              # sparse_prefill_fwd returns base-2 LSE, unlike dense FlashMLA.
              lse_is_base2 = True

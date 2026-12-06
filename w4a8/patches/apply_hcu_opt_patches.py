@@ -668,6 +668,68 @@ def _apply_dsa_backend(do_prefill: bool, do_decode: bool):
             )"""
     if do_decode:
         s = replace_once(s, old_mla_dec, new_mla_dec, "dsa_dedup_mla_decode")
+
+    old_mls_pref = """        if raw_sparse_prefill_fwd is not None:
+            o, _, lse = raw_sparse_prefill_fwd(
+                q_input,
+                kv_cache,
+                indices_input,
+                sm_scale,
+                v_head_dim,
+                # HYV4's per-head learnable attention sink: the kernel folds
+                # the virtual-key logit into the online softmax denominator.
+                attn_sink,
+                topk_length,
+            )
+        else:
+            o, _, lse = flash_mla_sparse_fwd(
+                q=q_input,
+                kv=kv_cache,
+                indices=indices_input,
+                sm_scale=sm_scale,
+                d_v=v_head_dim,
+                attn_sink=attn_sink,
+                topk_length=topk_length,
+            )"""
+    new_mls_pref = """        _use_hcu_mls_prefill = (
+            _is_hcu
+            and os.environ.get("SGLANG_HCU_MLS_RESIDENT_PREFILL", "1") == "1"
+            and attn_sink is None
+            and v_head_dim == 512
+            and q_input.ndim == 3
+            and tuple(q_input.shape[1:]) == (64, 576)
+            and kv_cache.ndim == 3
+            and tuple(kv_cache.shape[1:]) == (1, 576)
+            and 0 < kv_cache.stride(0) < 8192
+            and tuple(indices_input.shape) == (num_tokens, 1, 2048)
+            and q_input.dtype == kv_cache.dtype == torch.bfloat16
+            and q_input.stride(-1) == kv_cache.stride(-1) == indices_input.stride(-1) == 1
+        )
+        _eff_topk_length = None if _use_hcu_mls_prefill else topk_length
+        if raw_sparse_prefill_fwd is not None:
+            o, _, lse = raw_sparse_prefill_fwd(
+                q_input,
+                kv_cache,
+                indices_input,
+                sm_scale,
+                v_head_dim,
+                # HYV4's per-head learnable attention sink: the kernel folds
+                # the virtual-key logit into the online softmax denominator.
+                attn_sink,
+                _eff_topk_length,
+            )
+        else:
+            o, _, lse = flash_mla_sparse_fwd(
+                q=q_input,
+                kv=kv_cache,
+                indices=indices_input,
+                sm_scale=sm_scale,
+                d_v=v_head_dim,
+                attn_sink=attn_sink,
+                topk_length=_eff_topk_length,
+            )"""
+    if do_prefill:
+        s = replace_once(s, old_mls_pref, new_mls_pref, "dsa_mls_resident_prefill")
     open(p, "w", encoding="utf-8").write(s)
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
@@ -936,6 +998,45 @@ def _apply_prefill_disagg_and_qcat():
                         StateType.SWA: _swa_payload,
                         StateType.DSA: _dsa_kv_pages_payload,"""
     s = replace_once(s, old_pre_dsa, new_pre_dsa, "prefill_dsa_delta_state")
+
+    old_pre_loop = """            self.waiting_queue.extend(
+                self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
+            )
+
+            # Get the next batch to run"""
+    new_pre_loop = """            self.waiting_queue.extend(
+                self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
+            )
+            _coal_iters = int(__import__("os").environ.get("SGLANG_HCU_BOOTSTRAP_COALESCE_ITERS", "0"))
+            if (
+                _coal_iters > 0
+                and self.chunked_req is None
+                and self.running_batch.is_empty()
+                and getattr(self, "last_batch", None) is None
+                and 0 < len(self.waiting_queue) < 8
+                and (
+                    len(self.disagg_prefill_bootstrap_queue.queue) > 0
+                    or len(self.waiting_queue[0].origin_input_ids) >= 16384
+                )
+            ):
+                for _ci in range(_coal_iters):
+                    time.sleep(0.002)
+                    _more_reqs = self.request_receiver.recv_requests()
+                    self.process_input_requests(_more_reqs)
+                    self.waiting_queue.extend(
+                        self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
+                    )
+                    if len(self.waiting_queue) >= 8:
+                        break
+                    if _ci >= 1 and len(self.disagg_prefill_bootstrap_queue.queue) == 0:
+                        break
+
+            # Get the next batch to run"""
+    if s.count(old_pre_loop) != 2:
+        raise RuntimeError(
+            f"[prefill_bootstrap_coalesce] expected 2 matches, got {s.count(old_pre_loop)}"
+        )
+    s = s.replace(old_pre_loop, new_pre_loop, 2)
     open(p, "w", encoding="utf-8").write(s)
     py_compile.compile(p, doraise=True)
     print(f"[apply] patched {os.path.relpath(p, PURELIB)}")
@@ -973,8 +1074,10 @@ def verify_all(scope: str = "all"):
     if do_prefill:
         checks.extend([
             ("sglang/srt/layers/attention/dsa_backend.py", "SGLANG_HCU_COMPACT_KV_LAYER_SPLIT"),
+            ("sglang/srt/layers/attention/dsa_backend.py", "SGLANG_HCU_MLS_RESIDENT_PREFILL"),
             ("megamoe/w4a8.py", "stage_w4a8_6144_k8"),
             ("sglang/srt/layers/moe/mega_moe.py", "SGLANG_MEGAMOE_FUSED_STAGE_GRAPH"),
+            ("sglang/srt/disaggregation/prefill.py", "SGLANG_HCU_BOOTSTRAP_COALESCE_ITERS"),
             ("sglang/srt/models/deepseek_common/attention_forward_methods/forward_mla_rocm.py", "SGLANG_HCU_MLA_QCAT_CP"),
         ])
 

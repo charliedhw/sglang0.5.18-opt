@@ -51,7 +51,7 @@ __global__ __launch_bounds__(256) void compact_kv_bitmap_kernel(
   for (int w = blockIdx.x * 256 + threadIdx.x; w < bitmap_words; w += gridDim.x * 256) {
     uint32_t mask = bitmap[w];
     if (mask != 0u) {
-      bitmap[w] = 0u; // self-clearing for next call (CUDA-graph safe!)
+      bitmap[w] = 0u;
       int cnt = __popc(mask);
       int base = atomicAdd(unique_count, cnt);
       while (mask != 0u) {
@@ -114,16 +114,18 @@ __global__ __launch_bounds__(256) void gather_dequant_unique_kv_kernel(
 }
 
 // ============================================================================
-// 2. 2-Pass FP16-Coarse-Histogram + FP32-Boundary Ragged Top-2048 (for Prefill)
-//    Reads global memory ONLY TWICE (Pass 1: 11-bit fp16 coarse histogram in
-//    per-wave LDS banks to eliminate atomic contention; Pass 2: direct fp32
-//    boundary collect of strictly-above + LDS radix resolve of threshold bin).
+// 2. v3 Contiguous-Block-Sampled 32-bit Radix-Guided 1-Pass Ragged Top-2048
+//    - 64 contiguous 256B float4 sample bursts (16 KB = <2us, vs 100% cachelines!)
+//    - Exact 32-bit IEEE-754 key threshold in LDS (immune to L0 coarse-bin skew!)
+//    - Zero LDS histogram atomics during main float4 HBM streaming pass!
+//    - Exact O(N) 32-bit in-LDS radix select + deterministic index tie-break!
+//    - 32,304 B LDS <= 32 KB -> 2 CTAs/CU (16 waves/CU) full occupancy!
 // ============================================================================
 
 constexpr int kTopK = 2048;
-constexpr int kRThreads = 512;             // 8 waves -> 2 CTAs/CU occupancy!
+constexpr int kRThreads = 512;
 constexpr int kWave = 64;
-constexpr int kRWaves = kRThreads / kWave; // 8 waves
+constexpr int kRWaves = kRThreads / kWave;
 constexpr int kCoarseBits = 11;
 constexpr int kCoarseBins = 1 << kCoarseBits; // 2048 bins
 
@@ -141,6 +143,81 @@ __device__ __forceinline__ uint32_t extract_coarse11(float x) {
   return key >> (16 - kCoarseBits);
 }
 
+// Helper: find exact `target_rank`-th largest 32-bit key in `keys[0..n_keys)` purely in LDS!
+// Writes exact 32-bit key to `s_res[0]` (as uint32) and strictly-greater count (`> key`) to `s_res[1]`.
+__device__ __forceinline__ void lds_radix_select_u32(
+    const uint32_t* keys,
+    int n_keys,
+    int target_rank,
+    int* hist,
+    int* s_wtot,
+    int* s_res,
+    int tid,
+    int lane,
+    int w) {
+  uint32_t prefix32 = 0u;
+  int strictly_above = 0;
+  const int shifts[3] = {21, 10, 0};
+  const int bits[3]   = {11, 11, 10};
+
+  #pragma unroll
+  for (int pass = 0; pass < 3; ++pass) {
+    const int sh = shifts[pass];
+    const int nb = bits[pass];
+    const uint32_t mask = (1u << nb) - 1u;
+    const int prev_sh = sh + nb;
+    const int need = target_rank - strictly_above;
+
+    for (int i = tid; i < kCoarseBins; i += kRThreads) hist[i] = 0;
+    __syncthreads();
+
+    for (int i = tid; i < n_keys; i += kRThreads) {
+      const uint32_t k = keys[i];
+      if (pass == 0 || (k >> prev_sh) == prefix32) {
+        atomicAdd(&hist[(k >> sh) & mask], 1);
+      }
+    }
+    __syncthreads();
+
+    constexpr int BPT = kCoarseBins / kRThreads; // 4
+    int h[BPT], s = 0;
+    #pragma unroll
+    for (int j = 0; j < BPT; ++j) { h[j] = hist[tid * BPT + j]; s += h[j]; }
+    int x = s;
+    #pragma unroll
+    for (int o = 1; o < kWave; o <<= 1) {
+      int y = __shfl_down(x, o, kWave);
+      if (lane + o < kWave) x += y;
+    }
+    if (lane == 0) s_wtot[w] = x;
+    __syncthreads();
+
+    int after = 0;
+    for (int v = w + 1; v < kRWaves; ++v) after += s_wtot[v];
+    const int suf = x + after, suf_next = suf - s;
+    if (suf >= need && suf_next < need) {
+      int acc = suf_next;
+      #pragma unroll
+      for (int j = BPT - 1; j >= 0; --j) {
+        if (acc + h[j] >= need) {
+          s_res[0] = static_cast<int>(tid * BPT + j);
+          s_res[1] = strictly_above + acc;
+          break;
+        }
+        acc += h[j];
+      }
+    }
+    __syncthreads();
+    prefix32 = (prefix32 << nb) | static_cast<uint32_t>(s_res[0]);
+    strictly_above = s_res[1];
+  }
+  if (tid == 0) {
+    s_res[0] = static_cast<int>(prefix32);
+    s_res[1] = strictly_above;
+  }
+  __syncthreads();
+}
+
 __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
     const float* __restrict__ score,
     int64_t score_stride,
@@ -150,18 +227,12 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
     const int32_t* __restrict__ row_starts,
     int32_t* __restrict__ dst_indices) {
 
-  // LDS budget <= 32 KB so 2 CTAs/CU run concurrently (16 waves/CU)!
-  // - hist[2048] ints = 8 KB
-  // - tie_keys[4096] uint32 + tie_idxs[4096] int32 = 32 KB? Keep <= 32 KB total:
-  //   With 11-bit coarse bins (2048 bins), threshold bin rarely exceeds 2048 items;
-  //   cap fast-path tie buffer at 3072 (24 KB), with exact fallback if tie_cnt > 3072!
-  constexpr int kTieCap = 2560;
-  __shared__ int hist[kCoarseBins];        //  8,192 B
-  __shared__ uint32_t tie_keys[kTieCap];   // 10,240 B
-  __shared__ int32_t  tie_idxs[kTieCap];   // 10,240 B
-  __shared__ int s_wtot[kRWaves];          //     32 B
-  __shared__ int s_res[4];                 //     16 B (bin, above_cnt, above_write_cnt, tie_write_cnt)
-  // Total LDS = 28,720 B <= 32,768 B -> 2 blocks/CU!
+  constexpr int kTieCap = 3008;
+  __shared__ int hist[kCoarseBins];
+  __shared__ uint32_t tie_keys[kTieCap];
+  __shared__ int32_t  tie_idxs[kTieCap];
+  __shared__ int s_wtot[kRWaves];
+  __shared__ int s_res[4];
 
   const int64_t row = blockIdx.x;
   const int tid = threadIdx.x;
@@ -183,32 +254,219 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
     return;
   }
 
-  // Clear coarse histogram + counters
-  for (int i = tid; i < kCoarseBins; i += kRThreads) hist[i] = 0;
-  if (tid < 4) s_res[tid] = 0;
-  __syncthreads();
-
   const float* vals = score + row * score_stride + rs;
-  // Align float4 pointer! Handle 0..3 unaligned prefix elements cleanly
   const uintptr_t addr = reinterpret_cast<uintptr_t>(vals);
   const int mis = static_cast<int>((addr >> 2) & 3u);
   const int prefix = (mis == 0) ? 0 : std::min(len, 4 - mis);
   const int vec_len = ((len - prefix) & ~3);
   const int tail_start = prefix + vec_len;
+  const float4* vals4 = reinterpret_cast<const float4*>(vals + prefix);
+  const int n_vec4 = vec_len >> 2;
+  const uint64_t lt_mask = lane == 0 ? 0ull : (~0ull >> (64 - lane));
 
-  // ---- Pass 1 (READ #1): 11-bit coarse histogram with float4 loads ----
+  // ---- Long-Context (n_vec4 >= 2048, i.e. len >= 8192) Contiguous-Burst 32-bit Guided 1-Pass ----
+  if (n_vec4 >= 2048) {
+    // Sample 4096 floats (1024 float4s = 64 bursts of 16 contiguous float4s = 16 KB total!)
+    // Store temporarily in contiguous 6016-slot LDS union (tie_keys + tie_idxs) before scan!
+    uint32_t* samp_buf = tie_keys; // tie_keys[3008] followed by tie_idxs[3008] -> use split store!
+    uint32_t* samp_hi  = reinterpret_cast<uint32_t*>(tie_idxs);
+    constexpr int kBursts = 64;
+    constexpr int kVec4PerBurst = 16; // 64 * 16 = 1024 float4s = 4096 floats!
+    // 512 threads: each thread loads 2 float4s (8 floats) -> 512 * 2 = 1024 float4s!
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+      const int v_id = u * kRThreads + tid; // 0..1023
+      const int burst = v_id >> 4;          // 0..63
+      const int off   = v_id & 15;          // 0..15 (contiguous 256B cacheline burst!)
+      const int base_v4 = static_cast<int>((static_cast<int64_t>(burst) * (n_vec4 - kVec4PerBurst)) / (kBursts - 1));
+      const float4 f = vals4[base_v4 + off];
+      const int out0 = v_id << 2;
+      const uint32_t k0 = to_key32(f.x), k1 = to_key32(f.y), k2 = to_key32(f.z), k3 = to_key32(f.w);
+      if (out0 + 3 < kTieCap) {
+        samp_buf[out0 + 0] = k0; samp_buf[out0 + 1] = k1;
+        samp_buf[out0 + 2] = k2; samp_buf[out0 + 3] = k3;
+      } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t kj = (j == 0) ? k0 : ((j == 1) ? k1 : ((j == 2) ? k2 : k3));
+          const int p = out0 + j;
+          if (p < kTieCap) samp_buf[p] = kj;
+          else samp_hi[p - kTieCap] = kj;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Exact 32-bit select of target_s out of 4096 sampled keys in LDS (~4 us, 0 HBM!):
+    const int target_s = std::max(2, std::min(4094, static_cast<int>((2496ll * 4096) / len)));
+    uint32_t cut_prefix32 = 0u;
+    int cut_above = 0;
+    {
+      const int shifts[3] = {21, 10, 0};
+      const int bits[3]   = {11, 11, 10};
+      #pragma unroll
+      for (int pass = 0; pass < 3; ++pass) {
+        const int sh = shifts[pass];
+        const int nb = bits[pass];
+        const uint32_t mask = (1u << nb) - 1u;
+        const int prev_sh = sh + nb;
+        const int need = target_s - cut_above;
+        for (int i = tid; i < kCoarseBins; i += kRThreads) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < 4096; i += kRThreads) {
+          const uint32_t k = (i < kTieCap) ? samp_buf[i] : samp_hi[i - kTieCap];
+          if (pass == 0 || (k >> prev_sh) == cut_prefix32) {
+            atomicAdd(&hist[(k >> sh) & mask], 1);
+          }
+        }
+        __syncthreads();
+        constexpr int BPT = kCoarseBins / kRThreads;
+        int h[BPT], s = 0;
+        #pragma unroll
+        for (int j = 0; j < BPT; ++j) { h[j] = hist[tid * BPT + j]; s += h[j]; }
+        int x = s;
+        #pragma unroll
+        for (int o = 1; o < kWave; o <<= 1) {
+          int y = __shfl_down(x, o, kWave);
+          if (lane + o < kWave) x += y;
+        }
+        if (lane == 0) s_wtot[w] = x;
+        __syncthreads();
+        int after = 0;
+        for (int v = w + 1; v < kRWaves; ++v) after += s_wtot[v];
+        const int suf = x + after, suf_next = suf - s;
+        if (suf >= need && suf_next < need) {
+          int acc = suf_next;
+          #pragma unroll
+          for (int j = BPT - 1; j >= 0; --j) {
+            if (acc + h[j] >= need) {
+              s_res[0] = static_cast<int>(tid * BPT + j);
+              s_res[1] = cut_above + acc;
+              break;
+            }
+            acc += h[j];
+          }
+        }
+        __syncthreads();
+        cut_prefix32 = (cut_prefix32 << nb) | static_cast<uint32_t>(s_res[0]);
+        cut_above = s_res[1];
+      }
+    }
+    const uint32_t cut_key32 = cut_prefix32;
+    if (tid < 4) s_res[tid] = 0;
+    __syncthreads();
+
+    // Single-pass HBM scan with ZERO histogram atomics!
+    if (tid < prefix) {
+      const uint32_t k = to_key32(vals[tid]);
+      if (k >= cut_key32) {
+        const int p = atomicAdd(&s_res[2], 1);
+        if (p < kTieCap) { tie_keys[p] = k; tie_idxs[p] = tid; }
+      }
+    }
+    for (int base4 = w * kWave; base4 < n_vec4; base4 += kRThreads) {
+      const int idx4 = base4 + lane;
+      const float4 f = (idx4 < n_vec4) ? vals4[idx4] : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+      const uint32_t kv[4] = {to_key32(f.x), to_key32(f.y), to_key32(f.z), to_key32(f.w)};
+      int nc = 0;
+      uint32_t mc = 0u;
+      if (idx4 < n_vec4) {
+        if (kv[0] >= cut_key32) { mc |= 1u; ++nc; }
+        if (kv[1] >= cut_key32) { mc |= 2u; ++nc; }
+        if (kv[2] >= cut_key32) { mc |= 4u; ++nc; }
+        if (kv[3] >= cut_key32) { mc |= 8u; ++nc; }
+      }
+      const uint64_t b0 = __ballot(nc & 1), b1 = __ballot(nc & 2), b2 = __ballot(nc & 4);
+      const int tot_c = __popcll(b0) + 2 * __popcll(b1) + 4 * __popcll(b2);
+      if (tot_c > 0) {
+        const int pre_c = __popcll(b0 & lt_mask) + 2 * __popcll(b1 & lt_mask) + 4 * __popcll(b2 & lt_mask);
+        int base_c = 0;
+        if (lane == 0) base_c = atomicAdd(&s_res[2], tot_c);
+        base_c = __shfl(base_c, 0, kWave) + pre_c;
+        const int i0 = prefix + (idx4 << 2);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (mc & (1u << j)) {
+            if (base_c < kTieCap) {
+              tie_keys[base_c] = kv[j];
+              tie_idxs[base_c] = i0 + j;
+            }
+            ++base_c;
+          }
+        }
+      }
+    }
+    if (tail_start + tid < len) {
+      const int idx = tail_start + tid;
+      const uint32_t k = to_key32(vals[idx]);
+      if (k >= cut_key32) {
+        const int p = atomicAdd(&s_res[2], 1);
+        if (p < kTieCap) { tie_keys[p] = k; tie_idxs[p] = idx; }
+      }
+    }
+    __syncthreads();
+
+    const int n_cand = s_res[2];
+    if (n_cand >= kTopK && n_cand <= kTieCap) {
+      // Exact O(n_cand) 32-bit radix select on tie_keys[0..n_cand) in LDS!
+      lds_radix_select_u32(tie_keys, n_cand, kTopK, hist, s_wtot, s_res, tid, lane, w);
+      const uint32_t exact_k32 = static_cast<uint32_t>(s_res[0]);
+      const int fast_above = s_res[1];
+      const int fast_rem = kTopK - fast_above;
+      if (tid == 0) { s_res[2] = 0; s_res[3] = 0; }
+      __syncthreads();
+
+      for (int i = tid; i < n_cand; i += kRThreads) {
+        const uint32_t k = tie_keys[i];
+        if (k > exact_k32) {
+          const int pos = atomicAdd(&s_res[2], 1);
+          if (pos < kTopK) dst[pos] = tie_idxs[i] + bias;
+        } else if (k == exact_k32 && fast_rem > 0) {
+          const int tpos = atomicAdd(&s_res[3], 1);
+          if (tpos < kCoarseBins) hist[tpos] = i;
+        }
+      }
+      __syncthreads();
+
+      if (fast_rem <= 0) return;
+      const int n_bties = s_res[3];
+      if (n_bties <= kCoarseBins) {
+        if (n_bties <= fast_rem) {
+          for (int t = tid; t < fast_rem; t += kRThreads) {
+            dst[fast_above + t] = (t < n_bties) ? (tie_idxs[hist[t]] + bias) : -1;
+          }
+        } else {
+          // Exact 32-bit float bit-ties (all have identical key == exact_k32 -> rank strictly by smaller index!)
+          for (int t = tid; t < n_bties; t += kRThreads) {
+            const int32_t my_idx = tie_idxs[hist[t]];
+            int rnk = 0;
+            for (int u = 0; u < n_bties; ++u) {
+              rnk += (tie_idxs[hist[u]] < my_idx);
+            }
+            if (rnk < fast_rem) {
+              dst[fast_above + rnk] = my_idx + bias;
+            }
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  // ---- Exact 2-Pass Fallback (short sequences len < 8192 or extreme constant ties) ----
+  for (int i = tid; i < kCoarseBins; i += kRThreads) hist[i] = 0;
+  if (tid < 4) s_res[tid] = 0;
+  __syncthreads();
+
   if (tid < prefix) {
     atomicAdd(&hist[extract_coarse11(vals[tid])], 1);
   }
-  const float4* vals4 = reinterpret_cast<const float4*>(vals + prefix);
-  const int n_vec4 = vec_len >> 2;
   for (int idx4 = tid; idx4 < n_vec4; idx4 += kRThreads) {
     const float4 f = vals4[idx4];
     const uint32_t b0 = extract_coarse11(f.x);
     const uint32_t b1 = extract_coarse11(f.y);
     const uint32_t b2 = extract_coarse11(f.z);
     const uint32_t b3 = extract_coarse11(f.w);
-    // Coalesce identical bins within same thread!
     if (b0 == b1 && b1 == b2 && b2 == b3) {
       atomicAdd(&hist[b0], 4);
     } else {
@@ -223,16 +481,11 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
   }
   __syncthreads();
 
-  // Find coarse threshold bin t_bin where suffix(t_bin) >= kTopK > suffix(t_bin + 1)
   {
-    constexpr int BPT = kCoarseBins / kRThreads; // 4 bins/thread
-    int h[BPT];
-    int s = 0;
+    constexpr int BPT = kCoarseBins / kRThreads;
+    int h[BPT], s = 0;
     #pragma unroll
-    for (int j = 0; j < BPT; ++j) {
-      h[j] = hist[tid * BPT + j];
-      s += h[j];
-    }
+    for (int j = 0; j < BPT; ++j) { h[j] = hist[tid * BPT + j]; s += h[j]; }
     int x = s;
     #pragma unroll
     for (int o = 1; o < kWave; o <<= 1) {
@@ -243,15 +496,14 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
     __syncthreads();
     int after = 0;
     for (int v = w + 1; v < kRWaves; ++v) after += s_wtot[v];
-    const int suf = x + after;
-    const int suf_next = suf - s;
+    const int suf = x + after, suf_next = suf - s;
     if (suf >= kTopK && suf_next < kTopK) {
       int acc = suf_next;
       #pragma unroll
       for (int j = BPT - 1; j >= 0; --j) {
         if (acc + h[j] >= kTopK) {
-          s_res[0] = tid * BPT + j; // t_bin
-          s_res[1] = acc;           // strictly above count!
+          s_res[0] = tid * BPT + j;
+          s_res[1] = acc;
           break;
         }
         acc += h[j];
@@ -266,8 +518,6 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
   uint32_t t_prefix32 = 0;
   int shift32 = 32;
 
-  // Rare fallback (<0.01% heavily clustered / constant inputs where single FP16 coarse bin > kTieCap):
-  // refine exact 32-bit `to_key32` in 2x 11-bit + 10-bit passes!
   if (bin_count > kTieCap) {
     use_key32_refine = true;
     int sub_sizes[3] = {11, 11, 10};
@@ -329,13 +579,12 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
     }
   }
 
-  // ---- Pass 2 (READ #2): Single-pass exact coarse11 collect! ----
   auto classify = [&](float v, uint32_t& k_out) -> int {
     const uint32_t b = extract_coarse11(v);
-    if (b > t_bin) return 2; // strictly above
-    if (b < t_bin) return 0; // below
+    if (b > t_bin) return 2;
+    if (b < t_bin) return 0;
     k_out = to_key32(v);
-    if (!use_key32_refine) return 1; // tie in t_bin
+    if (!use_key32_refine) return 1;
     const uint32_t p = (shift32 == 0) ? k_out : (k_out >> shift32);
     return (p > t_prefix32) ? 2 : ((p == t_prefix32) ? 1 : 0);
   };
@@ -372,19 +621,17 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
         else if (cls == 1) { mt |= (1u << j); ++nt; }
       }
     }
-    // Wave-coalesced atomic reservation!
     int tot_a = 0, tot_t = 0;
-    const uint64_t lt = lane == 0 ? 0ull : (~0ull >> (64 - lane));
     int pre_a = 0, pre_t = 0;
     {
       uint64_t b0 = __ballot(na & 1), b1 = __ballot(na & 2), b2 = __ballot(na & 4);
       tot_a = __popcll(b0) + 2 * __popcll(b1) + 4 * __popcll(b2);
-      pre_a = __popcll(b0 & lt) + 2 * __popcll(b1 & lt) + 4 * __popcll(b2 & lt);
+      pre_a = __popcll(b0 & lt_mask) + 2 * __popcll(b1 & lt_mask) + 4 * __popcll(b2 & lt_mask);
     }
     {
       uint64_t b0 = __ballot(nt & 1), b1 = __ballot(nt & 2), b2 = __ballot(nt & 4);
       tot_t = __popcll(b0) + 2 * __popcll(b1) + 4 * __popcll(b2);
-      pre_t = __popcll(b0 & lt) + 2 * __popcll(b1 & lt) + 4 * __popcll(b2 & lt);
+      pre_t = __popcll(b0 & lt_mask) + 2 * __popcll(b1 & lt_mask) + 4 * __popcll(b2 & lt_mask);
     }
     int base_a = 0, base_t = 0;
     if (lane == 0) {
@@ -423,12 +670,6 @@ __global__ __launch_bounds__(kRThreads, 2) void ragged_topk_2048_kernel(
     return;
   }
 
-  // Resolve top `rem` out of `n_ties` (<= 2560) entirely in LDS (zero HBM traffic!!):
-  // Pack 64-bit key = (uint64_t(key32) << 32) | uint32_t(~idx) so higher score & lower idx win!
-  // For n_ties <= 2560 and 512 threads (~5 elements/thread), direct rank-count in LDS takes ~8 us!
-  // Wait: let's do 2-byte (16-bit) radix histogram on the lower 21 bits of key32 in `hist[2048]` -> 2us!
-  // Even cleaner & 100% exact for ANY tie distribution: parallel rank-select in LDS when n_ties <= 1024,
-  // or 11-bit sub-histogram in hist[2048] + rank-select!
   for (int i = tid; i < n_ties; i += kRThreads) {
     const uint32_t my_k = tie_keys[i];
     const int32_t  my_idx = tie_idxs[i];
@@ -454,10 +695,6 @@ __global__ __launch_bounds__(256) void fast_cat_512_64_bf16_kernel(
     int64_t stride_rope,
     uint16_t* __restrict__ out,
     int N) {
-  // 1 wave (64 lanes) copies 1 row of 576 bf16 (72 x uintx4? 512 bf16 = 64 x uintx4!! 64 bf16 = 8 x uintx4!!)
-  // Look how exact 64 lanes x uintx4 (8 bf16 = 16 bytes) is:
-  // - All 64 lanes load & store 512 bf16 in ONE 16B instruction!
-  // - Lanes 0..7 load & store 64 bf16 in ONE 16B instruction!
   const int wave_global = (blockIdx.x * 256 + threadIdx.x) >> 6;
   const int num_waves = gridDim.x * 4;
   const int lane = threadIdx.x & 63;

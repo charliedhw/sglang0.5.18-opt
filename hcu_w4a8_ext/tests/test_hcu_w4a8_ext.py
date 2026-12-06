@@ -52,7 +52,7 @@ def run_tests(bench: bool = False):
     assert torch.equal(out_i, ids.to(torch.int32)) and torch.equal(out_w, wts)
     print("[ok] stage_w4a8_6144_k8: bit-exact INT8 quant + route staging")
 
-    # 4. ragged_topk_2048: 2-pass FP16 coarse histogram + exact FP32 tie-resolve
+    # 4. ragged_topk_2048: v3 64-burst float4 sample + 3-pass 32-bit exact LDS radix select
     rows, cols = 512, 16384
     scores = torch.randn((rows, cols), dtype=torch.float32, device="cuda")
     row_starts = torch.randint(0, 128, (rows,), dtype=torch.int32, device="cuda")
@@ -67,7 +67,28 @@ def run_tests(bench: bool = False):
     assert torch.equal(torch.sort(ref_tk, dim=-1).values, torch.sort(out_tk, dim=-1).values), (
         "ragged_topk_2048 set mismatch vs reference!"
     )
-    print("[ok] ragged_topk_2048: 100% exact top-2048 index set match")
+    print("[ok] ragged_topk_2048 (16K): 100% exact top-2048 index set match")
+
+    # 4b. ragged_topk_2048 long-context 64K normal & Layer-0 clustered distributions
+    rows64, cols64 = 128, 65536
+    scores64 = torch.randn((rows64, cols64), dtype=torch.float32, device="cuda")
+    starts64 = torch.zeros((rows64,), dtype=torch.int32, device="cuda")
+    lens64 = torch.randint(58944, cols64 + 1, (rows64,), dtype=torch.int32, device="cuda")
+    offs64 = torch.zeros((rows64,), dtype=torch.int32, device="cuda")
+    ref64 = fast_topk_transform_ragged_fused(scores64, lens64, offs64, 2048, starts64)
+    out64 = hcu_w4a8_ext.ragged_topk_2048(scores64, lens64, offs64, starts64)
+    assert torch.equal(torch.sort(ref64, dim=-1).values, torch.sort(out64, dim=-1).values), (
+        "ragged_topk_2048 64K normal set mismatch!"
+    )
+    scores_clustered = scores64 * 1e-4 + 1.0
+    scores_clustered[:, :64] += 5.0
+    ref_cl = fast_topk_transform_ragged_fused(scores_clustered, lens64, offs64, 2048, starts64)
+    out_cl = hcu_w4a8_ext.ragged_topk_2048(scores_clustered, lens64, offs64, starts64)
+    assert torch.equal(torch.sort(ref_cl, dim=-1).values, torch.sort(out_cl, dim=-1).values), (
+        "ragged_topk_2048 64K clustered set mismatch!"
+    )
+    print("[ok] ragged_topk_2048 (64K normal + Layer-0 clustered): 100% exact top-2048 match")
+    del scores64, scores_clustered, ref64, out64, ref_cl, out_cl
 
     # 5. 4-layer amortized dedup_prepare_and_gather + gather_only_dequant
     M_q = 48

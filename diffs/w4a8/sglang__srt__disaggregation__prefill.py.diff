@@ -1,6 +1,66 @@
 --- a/sglang/srt/disaggregation/prefill.py
 +++ b/sglang/srt/disaggregation/prefill.py
-@@ -2228,11 +2228,22 @@
+@@ -1179,6 +1179,29 @@
+             self.waiting_queue.extend(
+                 self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
+             )
++            _coal_iters = int(__import__("os").environ.get("SGLANG_HCU_BOOTSTRAP_COALESCE_ITERS", "0"))
++            if (
++                _coal_iters > 0
++                and self.chunked_req is None
++                and self.running_batch.is_empty()
++                and getattr(self, "last_batch", None) is None
++                and 0 < len(self.waiting_queue) < 8
++                and (
++                    len(self.disagg_prefill_bootstrap_queue.queue) > 0
++                    or len(self.waiting_queue[0].origin_input_ids) >= 16384
++                )
++            ):
++                for _ci in range(_coal_iters):
++                    time.sleep(0.002)
++                    _more_reqs = self.request_receiver.recv_requests()
++                    self.process_input_requests(_more_reqs)
++                    self.waiting_queue.extend(
++                        self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
++                    )
++                    if len(self.waiting_queue) >= 8:
++                        break
++                    if _ci >= 1 and len(self.disagg_prefill_bootstrap_queue.queue) == 0:
++                        break
+ 
+             # Get the next batch to run
+             plan = self.get_next_disagg_prefill_batch_to_run(
+@@ -1218,6 +1241,29 @@
+             self.waiting_queue.extend(
+                 self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
+             )
++            _coal_iters = int(__import__("os").environ.get("SGLANG_HCU_BOOTSTRAP_COALESCE_ITERS", "0"))
++            if (
++                _coal_iters > 0
++                and self.chunked_req is None
++                and self.running_batch.is_empty()
++                and getattr(self, "last_batch", None) is None
++                and 0 < len(self.waiting_queue) < 8
++                and (
++                    len(self.disagg_prefill_bootstrap_queue.queue) > 0
++                    or len(self.waiting_queue[0].origin_input_ids) >= 16384
++                )
++            ):
++                for _ci in range(_coal_iters):
++                    time.sleep(0.002)
++                    _more_reqs = self.request_receiver.recv_requests()
++                    self.process_input_requests(_more_reqs)
++                    self.waiting_queue.extend(
++                        self.disagg_prefill_bootstrap_queue.pop_bootstrapped()
++                    )
++                    if len(self.waiting_queue) >= 8:
++                        break
++                    if _ci >= 1 and len(self.disagg_prefill_bootstrap_queue.queue) == 0:
++                        break
+ 
+             # Get the next batch to run
+             plan = self.get_next_disagg_prefill_batch_to_run(
+@@ -2228,11 +2274,22 @@
              # at the same loc as main KV on the same page_size).
              payloads = {StateType.PD_HIDDEN: _pd_hidden_payload}
              if last_chunk:

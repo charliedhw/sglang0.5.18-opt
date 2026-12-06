@@ -127,11 +127,13 @@ cat <<EOF
 === done (installed: int4-only, scope=$INT4_SCOPE) ===
 
 Start scripts (run inside each container):
-  1. Prefill node (CP8 + LayerSplit + MegaMoE):
+  1. Prefill node (CP8 + LayerSplit + MegaMoE + MLS-Resident + v3 TopK):
+       export HOST=<prefill node IP>
        export DIST_INIT_HOST=<prefill node ib7 IP>
        bash pd/p.sh
 
-  2. Decode node (DP8 + EP8 + ROCSHMEM IPC + Dedup+MLS):
+  2. Decode node (DP8 + EP8 + ROCSHMEM IPC + Dedup+MLS + RadixCache):
+       export HOST=<decode node IP>
        export DIST_INIT_HOST=<decode node ib7 IP>
        bash pd/d.sh
 

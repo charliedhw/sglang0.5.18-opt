@@ -34,10 +34,12 @@ bash install.sh --int4-only --no-gpu-verify # 跳过 GPU 单测（适用于无�
 
 ```bash
 # 1) Prefill 节点（容器内）
+export HOST=<Prefill节点管理或业务 IP>
 export DIST_INIT_HOST=<Prefill节点 ib7 IP>
 bash pd/p.sh
 
 # 2) Decode 节点（容器内）
+export HOST=<Decode节点管理或业务 IP>
 export DIST_INIT_HOST=<Decode节点 ib7 IP>
 bash pd/d.sh
 # 若使用 sglang.bench_serving --fake-prefill 单测 Decode 峰值，改跑：
@@ -75,12 +77,12 @@ bash uninstall.sh --int4-only --remove-ext  # 同时移除 site-packages 下的 
 
 ## 3. 核心优化与环境变量开关汇总
 
-### 3.1 `hcu_w4a8_ext` 自定义 `gfx938` HIP 算子
+### 3.1 `hcu_w4a8_ext` 自定义 `gfx938` HIP 算子（v3）
 
 | 算子函数 | 作用域 | 环境变量开关 | 加速比与收益 | 精度验证 |
 |---|---|---|---|---|
 | `dedup_prepare_and_gather` + `gather_only_dequant` | Decode | `SGLANG_HCU_DEDUP_MLA_DECODE=1`（`MIN_M=36, MAX_M=192`） | `1.96×`（`bs=32` 单步省 **`38.8 ms`**） | 余弦 `0.99999+`，Greedy 100% 一致 |
-| `ragged_topk_2048` | Prefill / Decode | `SGLANG_HCU_RAGGED_TOPK_EXT=1` | `2.05×`（32K chunk `64.2 → 32.3 ms`） | Top-2048 集合 **100% 一致** |
+| `ragged_topk_2048`（v3） | Prefill / Decode | `SGLANG_HCU_RAGGED_TOPK_EXT=1` | 64 段 `float4` 突发采样 + LDS 3-pass 精确 32-bit 阈值收缩：64K 常规 **`3.03×`**（`1744 → 575 us`），Layer 0 聚集 **`6.70×`**（`4843 → 724 us`） | Top-2048 集合 **100% 精确一致** |
 | `fast_cat_kv_bf16` | Prefill / Decode | `SGLANG_HCU_FAST_KV_OPS=1` | `7.8×`（32K chunk `42.8 → 5.53 ms`） | **逐 bit 一致** |
 | `paged_dequant_fast` | Prefill / Decode | `SGLANG_HCU_FAST_KV_OPS=1` | `1.37×`（`113.9 → 83.3 us`） | **逐 bit 一致** |
 | `stage_w4a8_6144_k8` | Prefill | `SGLANG_HCU_HIP_STAGE_W4A8=1` | `9.3×`（`56.8 → 6.1 us/layer`） | INT8 与路由 **逐 bit 一致** |
@@ -90,28 +92,30 @@ bash uninstall.sh --int4-only --remove-ext  # 同时移除 site-packages 下的 
 | 优化项 | 适用侧 | 开关 / 配置 | 实测收益 |
 |---|---|---|---|
 | 单机 EP8 `DeepEP` HSW P2P 直连 | Decode | `ROCSHMEM_BACKEND=ipc` | 消除 GDA IB 环回，80 层 `68.7 → 26.6 ms`（`2.58×`，省 **`42.1 ms/step`**） |
-| PD `LayerSplit` 共享前缀物理 KV 压缩 | Prefill | `SGLANG_HCU_COMPACT_KV_LAYER_SPLIT=1` | 90% 前缀命中吞吐 **`+27.2% ~ +37.8%`**，`P99 TTFT -46.5%` |
+| Mooncake RDMA 本地 NUMA 网卡绑定 | P + D | `--disaggregation-ib-device "$DISAGG_IB_MAP"` | 消除跨 Socket 轮询，单卡连续 RDMA 带宽达 **`39.01 GB/s`** / 碎片化 **`14.0~15.2 GB/s`** |
+| Decode 端 RadixCache 前缀复用 | Decode | `--disaggregation-decode-enable-radix-cache` + `SGLANG_HCU_DSA_DELTA_STATE=0` | 90% 前缀命中跳过重复 KV 搬运，64K 单请求传输仅 **`27.4 ms`** |
+| 解锁 `gfx938` `MLS-Resident` 稀疏注意力 | Prefill | `SGLANG_HCU_MLS_RESIDENT_PREFILL=1` | `[5768, 64, 576]` 稀疏注意力 `24.48 → 10.98 ms`（**`2.23×`**，`cos=1.000000`） |
+| PD `LayerSplit` 共享前缀物理 KV 压缩 | Prefill | `SGLANG_HCU_COMPACT_KV_LAYER_SPLIT=1` | 90% 前缀命中 16K 吞吐 **`+28.6% ~ +57.5%`**，`P99 TTFT -53.2%` |
 | CP8 零拷贝 MLA Q 拼接 + 融合 RoPE | Prefill | `SGLANG_HCU_MLA_QCAT_CP=1` | 消除 `concat_mla_absorb_q` 与 `632×` 独立 RoPE，每 chunk 省 **`~43.5 ms`** |
+| Prefill Bootstrap 微批确定性聚合 | Prefill | `SGLANG_HCU_BOOTSTRAP_COALESCE_ITERS=40` | 消除多并发长文请求因分词抖动拆成 `1 + 7` 碎波次 |
+| MegaMoE 精确激活行同步防 KV 脏写 | Prefill | `MEGAMOE_W4A8_HOST_SYNC_ROWS=1` + `DEVICE_ROWS=0` | 根除尾片/偏斜路由漏算导致的 KV 污染，长文多并发 `accept_len` 稳定在 **`3.5 ~ 5.28`** |
+| `128K` `mqa_logits` 显存分块保护 | Prefill | `SGLANG_NSA_MQA_LOGITS_MEMORY_BUDGET_GB=2` | 避免 `128K` 超长上下文 `mqa_logits` 临时缓冲峰值 OOM |
 | Draft LM Head `vp_size=8` Skinny 调优 | Decode | `--speculative-draft-lm-head-vp-size 8` + `(2,2,1)` | `7.48 → 1.59 ms/step`（省 `5.89 ms/step`） |
 | TopK-2048 绕过冗余 SplitKV 合并 | Decode | `FLASH_MLA_SPARSE_DECODE_DISABLE_SPLITKV=1` | `bs=1` 单步省 `~14.7 ms` |
-| MegaMoE 零 Host 同步激活量化 | Prefill | `MEGAMOE_W4A8_DEVICE_ROWS=1` | 消除每层 `offsets[-1].item()` Host 阻塞同步 |
-| 修复 PD 前缀命中 EAGLE 接受率退化 | P + D | `SGLANG_GLM_ALLOW_PD_FUSED_KV=0` + 关闭实验性 Decode Radix Cache | 前缀命中请求 `accept_len` 从 `1.00` 恢复至 **`3.5 ~ 6.0`** |
 
 ---
 
-## 4. 实测性能对比（无 EPLB 生产配置 vs 基线报告）
+## 4. 实测性能对比（无 EPLB / 无 DSpark 生产配置 vs 基线报告）
 
 详细测试数据与原理分析见 [`docs/GLM5.3_INT4_W4A8_PD_优化报告_20261205.md`](./docs/GLM5.3_INT4_W4A8_PD_优化报告_20261205.md)。
 
 | 类别 | 场景 | 基线报告 | 优化后实测 | 提升幅度 |
 |---|---|---:|---:|---:|
-| **Decode 步时** | `bs=1` / `bs=32` | `67.5 ms` / `277.9 ms` | **`49.9 ms` / `~191 ms`** | **步速 `+35.3%` / `+45.5%`** |
-| **Prefill（90% 命中）** | `prefill90_16k_c8` | `6,032.5 tok/s`（P99 `5274 ms`） | **`8,313.3 tok/s`**（P99 **`2824 ms`**） | **吞吐 `+37.8%`，P99 TTFT `-46.5%`** |
-| **Prefill（90% 命中）** | `prefill90_16k_c16` | `7,877.4 tok/s` | **`10,018.7 tok/s`** | **吞吐 `+27.2%`，P99 TTFT `-25.6%`** |
-| **Prefill（0% 缓存）** | `prefill0_16k_c1` | `8,793.7 tok/s` | **`10,307.3 ~ 10,856.4 tok/s`** | **吞吐 `+17.2% ~ +23.5%`** |
-| **Prefill（0% 缓存）** | `prefill0_64k_c1` | `10,010.5 tok/s` | **`11,972.0 tok/s`** | **吞吐 `+19.6%`** |
-| **端到端 E2E** | `e2e_chat1k_pcoff_c1` | `50.8 tok/s`（TPOT `19.67 ms`） | **`58.23 ~ 62.80 tok/s`**（**`15.89 ms`**） | **吞吐 `+14.6% ~ +23.6%`** |
-| **端到端 E2E** | `e2e_chat1k_pcoff_c16` | `568.0 tok/s`（TPOT `25.05 ms`） | **`654.29 tok/s`**（**`21.44 ms`**） | **吞吐 `+15.2%`，TPOT `-14.4%`** |
-| **端到端 E2E** | `e2e_chat1k_pcoff_c64` | Mean TPOT `36.86 ms`（**FAIL**） | **Mean TPOT `32.78 ms`（PASS ≤35ms）** | **跨过 SLA 达标线（`-11.1%`）** |
-| **端到端 E2E** | `e2e_long16k_pcoff_c4` | `160.4 tok/s`（TTFT `6346 ms`） | **`191.65 tok/s`**（**`3625 ms`**） | **吞吐 `+19.5%`，TTFT `-42.9%`** |
-| **端到端 E2E** | `e2e_long16k_pc0.9_c16` | TPOT `24.03 ms` / P99 TTFT `3827 ms` | **`21.61 ms`** / **`2718 ms`** | **P99 TPOT `-13.5%`，P99 TTFT `-29.0%`** |
+| **Decode 峰值吞吐** | `decode_fake` `per_dp=32 (g256)` | `3,809.7 tok/s`（TPOT `62.99 ms`） | **`4,748.9 tok/s`**（TPOT **`53.35 ms`**） | **吞吐 `+24.7%`，TPOT `-15.3%`** |
+| **Prefill（0% 缓存）** | `prefill0_16k_c1` / `prefill0_64k_c1` | `8,793.7` / `10,010.5 tok/s` | **`10,756.0` / `12,305.9 tok/s`** | **吞吐 `+22.3%` / `+22.9%`** |
+| **Prefill（90% 命中）** | `prefill90_16k` `c8 / c16 / c32` | `6,032.5 / 7,877.4 / 8,600.6 tok/s` | **`9,498.5 / 10,133.1 / 11,370.9 tok/s`** | **吞吐 `+57.5% / +28.6% / +32.2%`** |
+| **Prefill（90% 命中）** | `prefill90_64k_c8`（`CHUNK=32K`） | `10,423.7 tok/s`（P99 `5809 ms`） | **`10,998.7 tok/s`**（P99 **`4955 ms`**） | **吞吐 `+5.5%`，P99 TTFT `-14.7%`** |
+| **端到端 E2E（16K）** | `long16k_pc0.9` `c4 / c16 / c32 / c64` | `189.9 / 584.5 / 960.0 / 1523.6 tok/s` | **`208.4 / 618.0 / 1033.0 / 1622.6 tok/s`** | **吞吐 `+9.8% / +5.7% / +7.6% / +6.5%`** |
+| **端到端 E2E（64K）** | `long64k_pc0.9` `c4 / c8 / c16 / c32` | `172.4 / 301.4 / 499.2 / 841.1 tok/s` | **`196.0 / 322.7 / 551.3 / 849.5 tok/s`** | **吞吐 `+13.7% / +7.1% / +10.4%`，TPOT `-8%~-10%`** |
+| **端到端 E2E（128K）** | `ultra128k_pc0.9` `c1 / c2 / c4 / c8` | `48.6 / 90.1 / 170.2 / 275.5 tok/s` | **`58.5 / 100.0 / 186.4 / 316.3 tok/s`** | **吞吐 `+20.4% / +11.0% / +9.6% / +14.8%`** |
+| **端到端 E2E（1K）** | `chat1k_pcoff` `c16 / c64` | `568.0` / TPOT `36.86 ms (FAIL)` | **`639.5~654.3`** / **TPOT `32.78~33.98 ms (PASS)`** | **吞吐 `+15.2%`，c64 跨过 ≤35ms SLA** |
