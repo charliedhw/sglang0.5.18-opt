@@ -847,19 +847,19 @@ __global__ __launch_bounds__(256) void stage_w4a8_6144_k8_kernel(
     const uintx4* x_row4 = reinterpret_cast<const uintx4*>(x + static_cast<size_t>(row) * 6144);
     uint64_t* out_row8 = reinterpret_cast<uint64_t*>(out_x + static_cast<size_t>(row) * 6144);
 
-    uintx4 v4[3];
     float fv[3][8];
     float amax = 1e-10f;
     #pragma unroll
     for (int u = 0; u < 3; ++u) {
-      v4[u] = x_row4[u * 256 + tid];
-      const uint16_t* b16 = reinterpret_cast<const uint16_t*>(&v4[u]);
+      const uintx4 cur = x_row4[u * 256 + tid];
       #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        uint32_t bits = static_cast<uint32_t>(b16[j]) << 16;
-        float f = __uint_as_float(bits);
-        fv[u][j] = f;
-        amax = fmaxf(amax, fabsf(f));
+      for (int k = 0; k < 4; ++k) {
+        const uint32_t w32 = cur[k];
+        const float f0 = __uint_as_float(w32 << 16);
+        const float f1 = __uint_as_float(w32 & 0xFFFF0000u);
+        fv[u][2 * k + 0] = f0;
+        fv[u][2 * k + 1] = f1;
+        amax = fmaxf(amax, fmaxf(fabsf(f0), fabsf(f1)));
       }
     }
     #pragma unroll
@@ -878,10 +878,12 @@ __global__ __launch_bounds__(256) void stage_w4a8_6144_k8_kernel(
       for (int j = 0; j < 8; ++j) {
         q8[j] = static_cast<int8_t>(rintf(fv[u][j] * inv_scale));
       }
-      out_row8[u * 256 + tid] = *reinterpret_cast<const uint64_t*>(q8);
+      uint64_t packed64 = 0;
+      __builtin_memcpy(&packed64, q8, sizeof(uint64_t));
+      out_row8[u * 256 + tid] = packed64;
     }
     if (tid == 0) {
-      out_scale[row] = row_max * (1.0f / 127.0f);
+      out_scale[row] = row_max / 127.0f;
     }
     if (tid < 8) {
       const size_t roff = static_cast<size_t>(row) * 8 + tid;
